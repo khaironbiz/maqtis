@@ -42,6 +42,34 @@ class MT5Client:
         if not self._mt5.symbol_select(symbol, True): raise RuntimeError(f"symbol_select failed: {self._mt5.last_error()}")
         rates = self._mt5.copy_rates_from_pos(symbol, self._timeframes[timeframe], 0, bars)
         if rates is None or len(rates) == 0: raise RuntimeError(f"No rates: {self._mt5.last_error()}")
+        return self._rates_frame(rates)
+
+    def fetch_rates_range(self, symbol: str, timeframe: str, date_from, date_to) -> pd.DataFrame:
+        if timeframe not in self._timeframes:
+            raise ValueError(f"Unsupported timeframe: {timeframe}")
+        if date_from.tzinfo is None or date_to.tzinfo is None:
+            raise ValueError("MT5 history range timestamps must be timezone-aware")
+        if date_from >= date_to:
+            raise ValueError("History range start must precede end")
+        if not self._mt5.symbol_select(symbol, True):
+            raise RuntimeError(f"symbol_select failed: {self._mt5.last_error()}")
+        rates = self._mt5.copy_rates_range(
+            symbol,
+            self._timeframes[timeframe],
+            date_from,
+            date_to,
+        )
+        if rates is None:
+            raise RuntimeError(f"copy_rates_range failed: {self._mt5.last_error()}")
+        if len(rates) == 0:
+            return pd.DataFrame(columns=[
+                "candle_time", "open", "high", "low", "close",
+                "tick_volume", "real_volume", "spread_points",
+            ])
+        return self._rates_frame(rates)
+
+    @staticmethod
+    def _rates_frame(rates) -> pd.DataFrame:
         df = pd.DataFrame(rates)
         df["candle_time"] = pd.to_datetime(df["time"], unit="s", utc=True)
         return df[["candle_time","open","high","low","close","tick_volume","real_volume","spread"]].rename(columns={"spread":"spread_points"})

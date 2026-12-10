@@ -14,18 +14,32 @@ def upsert_candles(df, instrument_code: str, timeframe: str) -> int:
         iid = conn.execute(text("SELECT instrument_id FROM instruments WHERE code=:c"), {"c": instrument_code}).scalar_one_or_none()
         if iid is None:
             raise ValueError(f"Instrument {instrument_code!r} is not registered in schema.sql")
-        for row in df.to_dict(orient="records"):
-            conn.execute(text('''
+        statement = text('''
                 INSERT INTO market_candles
                 (instrument_id,timeframe,candle_time,open,high,low,close,tick_volume,real_volume,spread_points,source)
                 VALUES (:iid,:tf,:t,:o,:h,:l,:c,:tv,:rv,:sp,'MT5')
                 ON CONFLICT(instrument_id,timeframe,candle_time) DO UPDATE SET
                 open=EXCLUDED.open,high=EXCLUDED.high,low=EXCLUDED.low,close=EXCLUDED.close,
                 tick_volume=EXCLUDED.tick_volume,real_volume=EXCLUDED.real_volume,spread_points=EXCLUDED.spread_points
-            '''), {"iid": iid, "tf": timeframe, "t": row["candle_time"], "o": row["open"],
-                   "h": row["high"], "l": row["low"], "c": row["close"],
-                   "tv": int(row["tick_volume"]), "rv": int(row["real_volume"]),
-                   "sp": int(row["spread_points"])})
+            ''')
+        records = []
+        for row in df.to_dict(orient="records"):
+            timestamp = row["candle_time"]
+            if hasattr(timestamp, "to_pydatetime"):
+                timestamp = timestamp.to_pydatetime()
+            records.append({
+                "iid": iid,
+                "tf": timeframe,
+                "t": timestamp,
+                "o": row["open"],
+                "h": row["high"],
+                "l": row["low"],
+                "c": row["close"],
+                "tv": int(row["tick_volume"]) if not pd.isna(row["tick_volume"]) else None,
+                "rv": int(row["real_volume"]) if not pd.isna(row["real_volume"]) else None,
+                "sp": int(row["spread_points"]) if not pd.isna(row["spread_points"]) else None,
+            })
+        conn.execute(statement, records)
     return len(df)
 
 
