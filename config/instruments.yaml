@@ -1,0 +1,10 @@
+pilot:
+  name: XAUUSD
+  mt5_symbol: XAUUSD  # change to broker's exact symbol if needed
+  enabled: true
+  timeframes: [D1, H4, H1, M15]
+future_instruments:
+  EURUSD: {enabled: false, mt5_symbol: EURUSD}
+  GBPUSD: {enabled: false, mt5_symbol: GBPUSD}
+  NASDAQ: {enabled: false, mt5_symbol: NAS100} # verify exact product/contract
+  USDJPY: {enabled: false, mt5_symbol: USDJPY}

@@ -1,0 +1,187 @@
+import math
+import numpy as np
+import pandas as pd
+
+
+def calculate_metrics(trades: list[dict], initial_equity: float, candles: int) -> dict:
+    if not trades:
+        return {
+            "trade_count": 0,
+            "net_pnl": 0.0,
+            "return_pct": 0.0,
+            "win_rate": 0.0,
+            "profit_factor": 0.0,
+            "expectancy": 0.0,
+            "max_drawdown_pct": 0.0,
+            "sharpe": 0.0,
+            "sortino": 0.0,
+            "turnover": 0,
+            "exposure_pct": 0.0,
+            "total_cost": 0.0,
+            "wins": 0,
+            "losses": 0,
+        }
+
+    trade_frame = pd.DataFrame(trades)
+    net = trade_frame["net_pnl"].astype(float)
+    equity = initial_equity + net.cumsum()
+    peak = equity.cummax()
+    drawdown = (equity - peak) / peak.replace(0, np.nan)
+    max_drawdown = float((-drawdown.min()) * 100) if len(drawdown) else 0.0
+    wins = net[net > 0]
+    losses = net[net < 0]
+    gross_profit = float(wins.sum())
+    gross_loss = float(-losses.sum())
+
+    returns = net / initial_equity
+    sharpe = 0.0
+    sortino = 0.0
+    if len(returns) > 1:
+        sharpe = float(returns.mean() / returns.std(ddof=1) * math.sqrt(len(returns)))
+        downside = returns[returns < 0]
+        downside_std = downside.std(ddof=1) if len(downside) > 1 else 0.0
+        if downside_std > 0:
+            sortino = float(returns.mean() / downside_std * math.sqrt(len(returns)))
+
+    exposure_bars = sum(int(trade["holding_bars"]) for trade in trades)
+    return {
+        "trade_count": int(len(trades)),
+        "net_pnl": float(net.sum()),
+        "return_pct": float(net.sum() / initial_equity * 100),
+        "win_rate": float(len(wins) / len(trades) * 100),
+        "profit_factor": float(gross_profit / gross_loss) if gross_loss > 0 else 0.0,
+        "expectancy": float(net.mean()),
+        "max_drawdown_pct": max_drawdown,
+        "sharpe": sharpe,
+        "sortino": sortino,
+        "turnover": int(len(trades)),
+        "exposure_pct": float(exposure_bars / candles * 100) if candles else 0.0,
+        "total_cost": float(trade_frame["cost"].sum()),
+        "wins": int(len(wins)),
+        "losses": int(len(losses)),
+    }
+
+
+def run_backtest(
+    df: pd.DataFrame,
+    signals: pd.DataFrame,
+    *,
+    initial_equity: float = 10000.0,
+    contract_size: float = 100.0,
+    commission_per_contract: float = 0.0,
+    swap_per_contract_per_day: float = 0.0,
+    slippage_points: float = 0.0,
+    point_value: float = 1.0,
+    spread_points: float = 0.0,
+    point_size: float = 0.01,
+    volume: float = 0.01,
+    time_horizon: int = 16,
+) -> dict:
+    if df.empty:
+        return {"metrics": calculate_metrics([], initial_equity, 0), "trades": []}
+
+    candles = df.copy().sort_values("candle_time").reset_index(drop=True)
+    signal_map = {}
+    for row in signals.to_dict(orient="records"):
+        timestamp = pd.Timestamp(row["candle_time"])
+        signal_map[timestamp] = str(row.get("direction", row.get("predicted_label", "FLAT")))
+
+    trades = []
+    equity = float(initial_equity)
+    i = 0
+    while i < len(candles):
+        timestamp = pd.Timestamp(candles.iloc[i]["candle_time"])
+        direction = signal_map.get(timestamp, "FLAT")
+        if direction not in ("BUY", "SELL") or i + 1 >= len(candles):
+            i += 1
+            continue
+
+        entry_row = candles.iloc[i + 1]
+        atr = float(candles.iloc[i]["atr_14"]) if "atr_14" in candles else float("nan")
+        if not math.isfinite(atr) or atr <= 0:
+            i += 1
+            continue
+
+        spread_cost = spread_points * point_size
+        slippage_cost = slippage_points * point_size
+        if direction == "BUY":
+            entry_price = float(entry_row["close"]) + spread_cost / 2 + slippage_cost
+            stop = entry_price - atr
+            target = entry_price + 2 * atr
+        else:
+            entry_price = float(entry_row["close"]) - spread_cost / 2 - slippage_cost
+            stop = entry_price + atr
+            target = entry_price - 2 * atr
+
+        exit_price = None
+        exit_reason = "TIME"
+        holding_bars = 0
+        end = min(i + 1 + time_horizon + 1, len(candles))
+        for j in range(i + 1, end):
+            row = candles.iloc[j]
+            high = float(row["high"])
+            low = float(row["low"])
+            if direction == "BUY":
+                stop_hit = low <= stop
+                target_hit = high >= target
+                if stop_hit:
+                    exit_price = stop
+                    exit_reason = "STOP_SAME_CANDLE" if target_hit else "STOP"
+                    holding_bars = j - i
+                    break
+                if target_hit:
+                    exit_price = target
+                    exit_reason = "TARGET"
+                    holding_bars = j - i
+                    break
+            else:
+                stop_hit = high >= stop
+                target_hit = low <= target
+                if stop_hit:
+                    exit_price = stop
+                    exit_reason = "STOP_SAME_CANDLE" if target_hit else "STOP"
+                    holding_bars = j - i
+                    break
+                if target_hit:
+                    exit_price = target
+                    exit_reason = "TARGET"
+                    holding_bars = j - i
+                    break
+        else:
+            exit_row = candles.iloc[min(end - 1, len(candles) - 1)]
+            exit_price = float(exit_row["close"])
+            holding_bars = max(0, min(end - 1, len(candles) - 1) - i)
+
+        if exit_price is None:
+            i += 1
+            continue
+
+        price_diff = exit_price - entry_price if direction == "BUY" else entry_price - exit_price
+        gross_pnl = price_diff * contract_size * volume * point_value
+        commission = 2 * commission_per_contract * volume * contract_size
+        swap = swap_per_contract_per_day * volume * contract_size * (holding_bars / 96)
+        net_pnl = gross_pnl - commission - swap
+        cost = commission + swap + abs(spread_cost + slippage_cost) * contract_size * volume * point_value
+        equity += net_pnl
+
+        trades.append({
+            "entry_time": entry_row["candle_time"].isoformat(),
+            "exit_time": candles.iloc[min(i + holding_bars, len(candles) - 1)]["candle_time"].isoformat(),
+            "direction": direction,
+            "entry_price": entry_price,
+            "exit_price": exit_price,
+            "gross_pnl": gross_pnl,
+            "net_pnl": net_pnl,
+            "commission": commission,
+            "swap": swap,
+            "cost": cost,
+            "holding_bars": holding_bars,
+            "exit_reason": exit_reason,
+        })
+        i += max(holding_bars, 1)
+
+    return {
+        "metrics": calculate_metrics(trades, initial_equity, len(candles)),
+        "trades": trades,
+        "ending_equity": equity,
+    }

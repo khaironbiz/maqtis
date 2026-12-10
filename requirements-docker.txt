@@ -1,0 +1,9 @@
+pandas>=2.2,<3
+numpy>=1.26,<3
+SQLAlchemy>=2.0,<3
+psycopg[binary]>=3.2,<4
+pydantic-settings>=2.5,<3
+python-dotenv>=1.0,<2
+PyYAML>=6.0,<7
+loguru>=0.7,<1
+pytest>=8.3,<9

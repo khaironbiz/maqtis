@@ -1,0 +1,95 @@
+import pandas as pd
+from src.config import settings
+
+class MT5Client:
+    def __enter__(self):
+        try:
+            import MetaTrader5 as mt5
+        except ImportError as exc:
+            raise RuntimeError(
+                "MetaTrader 5 is available only on Windows and cannot be used by this Linux Docker container"
+            ) from exc
+        self._mt5 = mt5
+        self._timeframes = {
+            "M1": mt5.TIMEFRAME_M1,
+            "M5": mt5.TIMEFRAME_M5,
+            "M15": mt5.TIMEFRAME_M15,
+            "M30": mt5.TIMEFRAME_M30,
+            "H1": mt5.TIMEFRAME_H1,
+            "H4": mt5.TIMEFRAME_H4,
+            "D1": mt5.TIMEFRAME_D1,
+        }
+        kwargs = {}
+        if settings.mt5_path: kwargs["path"] = settings.mt5_path
+        if settings.mt5_login and settings.mt5_password and settings.mt5_server:
+            kwargs.update(login=settings.mt5_login,password=settings.mt5_password,server=settings.mt5_server)
+        if not mt5.initialize(**kwargs):
+            raise RuntimeError(f"MT5 initialize failed: {mt5.last_error()}")
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        mt5 = getattr(self, "_mt5", None)
+        if mt5 is not None:
+            mt5.shutdown()
+
+    def account_info(self):
+        info = self._mt5.account_info()
+        if info is None: raise RuntimeError(f"MT5 account_info failed: {self._mt5.last_error()}")
+        return info
+
+    def fetch_rates(self, symbol: str, timeframe: str, bars: int = 500) -> pd.DataFrame:
+        if timeframe not in self._timeframes: raise ValueError(f"Unsupported timeframe: {timeframe}")
+        if not self._mt5.symbol_select(symbol, True): raise RuntimeError(f"symbol_select failed: {self._mt5.last_error()}")
+        rates = self._mt5.copy_rates_from_pos(symbol, self._timeframes[timeframe], 0, bars)
+        if rates is None or len(rates) == 0: raise RuntimeError(f"No rates: {self._mt5.last_error()}")
+        df = pd.DataFrame(rates)
+        df["candle_time"] = pd.to_datetime(df["time"], unit="s", utc=True)
+        return df[["candle_time","open","high","low","close","tick_volume","real_volume","spread"]].rename(columns={"spread":"spread_points"})
+
+    def is_demo_account(self) -> bool:
+        account = self.account_info()
+        trade_mode = getattr(account, "trade_mode", None)
+        demo_mode = getattr(self._mt5, "ACCOUNT_TRADE_MODE_DEMO", None)
+        if demo_mode is not None and trade_mode is not None:
+            return trade_mode == demo_mode
+        return str(getattr(account, "server", "")).lower().find("demo") >= 0
+
+    def positions(self, symbol: str | None = None):
+        if symbol:
+            positions = self._mt5.positions_get(symbol=symbol)
+        else:
+            positions = self._mt5.positions_get()
+        if positions is None:
+            error = self._mt5.last_error()
+            if error and error[0] != 0:
+                raise RuntimeError(f"positions_get failed: {error}")
+            return []
+        return list(positions)
+
+    def orders(self, symbol: str | None = None):
+        if symbol:
+            orders = self._mt5.orders_get(symbol=symbol)
+        else:
+            orders = self._mt5.orders_get()
+        if orders is None:
+            error = self._mt5.last_error()
+            if error and error[0] != 0:
+                raise RuntimeError(f"orders_get failed: {error}")
+            return []
+        return list(orders)
+
+    def symbol_info(self, symbol: str):
+        if not self._mt5.symbol_select(symbol, True):
+            raise RuntimeError(f"symbol_select failed: {self._mt5.last_error()}")
+        info = self._mt5.symbol_info(symbol)
+        if info is None:
+            raise RuntimeError(f"symbol_info failed: {self._mt5.last_error()}")
+        return info
+
+    def tick(self, symbol: str):
+        if not self._mt5.symbol_select(symbol, True):
+            raise RuntimeError(f"symbol_select failed: {self._mt5.last_error()}")
+        tick = self._mt5.symbol_info_tick(symbol)
+        if tick is None:
+            raise RuntimeError(f"symbol_info_tick failed: {self._mt5.last_error()}")
+        return tick
