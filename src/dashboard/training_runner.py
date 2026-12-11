@@ -1,5 +1,6 @@
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+import importlib
 import json
 from pathlib import Path
 import re
@@ -7,10 +8,22 @@ import subprocess
 import sys
 import threading
 
+import src.backtest.engine as _backtest_engine
+from src.models.naming import build_model_version, resolve_session_mode
+
+if not hasattr(_backtest_engine, "DEFAULT_RANGING_SESSION_HOURS"):
+    _backtest_engine = importlib.reload(_backtest_engine)
+
+DEFAULT_INTRADAY_SESSION_HOURS = _backtest_engine.DEFAULT_INTRADAY_SESSION_HOURS
+DEFAULT_RANGING_SESSION_HOURS = _backtest_engine.DEFAULT_RANGING_SESSION_HOURS
+SESSION_FILTERED_TIMEFRAMES = _backtest_engine.SESSION_FILTERED_TIMEFRAMES
+default_session_hours = _backtest_engine.default_session_hours
+
 
 VALID_TIMEFRAMES = ("M1", "M5", "M15", "M30", "H1", "H4", "D1")
 VALID_MODEL_TYPES = ("lightgbm", "xgboost", "logistic")
-VALID_RR_RATIOS = ("1.5:1", "2:1", "3:1", "4:1", "5:1")
+VALID_STRATEGY_MODES = ("trend", "ranging")
+VALID_RR_RATIOS = ("1:1", "1.2:1", "1.5:1", "2:1", "3:1", "4:1", "5:1")
 DEFAULT_MULTI_TIMEFRAMES = ("D1", "H4", "H1", "M15")
 INSTRUMENT_PATTERN = re.compile(r"^[A-Z0-9._-]{2,32}$")
 VERSION_PATTERN = re.compile(r"^[a-zA-Z0-9._-]{1,32}$")
@@ -29,11 +42,16 @@ class TrainingConfig:
     feature_set_version: str = "v1-basic-multitf"
     model_version: str = "phase3-v1"
     model_type: str = "lightgbm"
+    strategy_mode: str = "trend"
+    ranging_adx_max: float = 25.0
     use_multitf: bool = True
     confidence_threshold: float = 0.0
     target_atr_multiple: float = 2.0
     stop_atr_multiple: float = 1.0
     time_horizon: int = 16
+    session_start_hour: int | None = None
+    session_end_hour: int | None = None
+    use_session_filter: bool | None = None
     run_features: bool = True
     run_training: bool = True
     run_backtest: bool = True
@@ -45,6 +63,8 @@ def validate_training_config(config: TrainingConfig) -> TrainingConfig:
     feature_set_version = config.feature_set_version.strip()
     model_version = config.model_version.strip()
     model_type = config.model_type.strip().lower()
+    strategy_mode = config.strategy_mode.strip().lower()
+    ranging_adx_max = float(config.ranging_adx_max)
     confidence_threshold = float(config.confidence_threshold)
     target_atr_multiple = float(config.target_atr_multiple)
     stop_atr_multiple = float(config.stop_atr_multiple)
@@ -59,6 +79,10 @@ def validate_training_config(config: TrainingConfig) -> TrainingConfig:
         raise ValueError(f"Versi model tidak valid: {config.model_version!r}")
     if model_type not in VALID_MODEL_TYPES:
         raise ValueError(f"Algoritma model tidak didukung: {config.model_type!r}")
+    if strategy_mode not in VALID_STRATEGY_MODES:
+        raise ValueError(f"Mode strategi tidak didukung: {config.strategy_mode!r}")
+    if not (5.0 <= ranging_adx_max <= 60.0):
+        raise ValueError("Batas ADX ranging harus berada di antara 5 dan 60.")
     if not (0.0 <= confidence_threshold <= 0.99):
         raise ValueError("Confidence threshold harus berada di antara 0.00 dan 0.99.")
     if not (0.2 <= target_atr_multiple <= 20.0):
@@ -70,17 +94,42 @@ def validate_training_config(config: TrainingConfig) -> TrainingConfig:
     if not (config.run_features or config.run_training or config.run_backtest):
         raise ValueError("Pilih minimal satu tahap (fitur, training, atau backtest).")
 
+    if config.use_session_filter is False:
+        sess_start, sess_end = None, None
+        eff_use_session = False
+    elif config.session_start_hour is not None and config.session_end_hour is not None:
+        sess_start = int(config.session_start_hour)
+        sess_end = int(config.session_end_hour)
+        if not (0 <= sess_start <= 23 and 0 <= sess_end <= 23):
+            raise ValueError("Jam sesi UTC harus berada di antara 0 dan 23.")
+        if sess_start == sess_end:
+            raise ValueError("Jam mulai dan jam selesai sesi UTC tidak boleh sama.")
+        eff_use_session = True
+    elif config.use_session_filter is True:
+        sess_start, sess_end = (
+            DEFAULT_RANGING_SESSION_HOURS if strategy_mode == "ranging" else DEFAULT_INTRADAY_SESSION_HOURS
+        )
+        eff_use_session = True
+    else:
+        sess_start, sess_end = default_session_hours(timeframe, strategy_mode)
+        eff_use_session = sess_start is not None and sess_end is not None
+
     return TrainingConfig(
         instrument=instrument,
         timeframe=timeframe,
         feature_set_version=feature_set_version,
         model_version=model_version,
         model_type=model_type,
+        strategy_mode=strategy_mode,
+        ranging_adx_max=ranging_adx_max,
         use_multitf=bool(config.use_multitf),
         confidence_threshold=confidence_threshold,
         target_atr_multiple=target_atr_multiple,
         stop_atr_multiple=stop_atr_multiple,
         time_horizon=int(config.time_horizon),
+        session_start_hour=sess_start,
+        session_end_hour=sess_end,
+        use_session_filter=eff_use_session,
         run_features=bool(config.run_features),
         run_training=bool(config.run_training),
         run_backtest=bool(config.run_backtest),
@@ -126,12 +175,21 @@ def build_training_commands(
             "--time-horizon", str(clean.time_horizon),
             "--model-version", clean.model_version,
             "--model-type", clean.model_type,
+            "--strategy-mode", clean.strategy_mode,
+            "--ranging-adx-max", f"{clean.ranging_adx_max:.1f}",
             "--confidence-threshold", f"{clean.confidence_threshold:.2f}",
             "--store",
             "--report", f"artifacts/{slug}-phase3-report.json",
         ]
         if clean.use_multitf:
             train_cmd.append("--use-multitf")
+        if clean.session_start_hour is not None and clean.session_end_hour is not None:
+            train_cmd.extend([
+                "--session-start-hour", str(clean.session_start_hour),
+                "--session-end-hour", str(clean.session_end_hour),
+            ])
+        elif clean.timeframe in SESSION_FILTERED_TIMEFRAMES:
+            train_cmd.append("--no-session-filter")
         commands.append((
             "training",
             f"Latih & simpan model ({clean.model_type})",
@@ -149,6 +207,13 @@ def build_training_commands(
         ]
         if clean.confidence_threshold > 0:
             bt_cmd.extend(["--confidence-threshold", f"{clean.confidence_threshold:.2f}"])
+        if clean.session_start_hour is not None and clean.session_end_hour is not None:
+            bt_cmd.extend([
+                "--session-start-hour", str(clean.session_start_hour),
+                "--session-end-hour", str(clean.session_end_hour),
+            ])
+        elif clean.timeframe in SESSION_FILTERED_TIMEFRAMES:
+            bt_cmd.append("--no-session-filter")
         commands.append((
             "backtest",
             "Evaluasi backtest (Fase 4)",
@@ -303,6 +368,11 @@ def start_auto_optimize_job(
     rr_ratios: list[str] | tuple[str, ...] = ("1.5:1", "2:1", "3:1", "4:1"),
     use_multitf: bool = True,
     refresh_features: bool = True,
+    strategy_mode: str = "trend",
+    ranging_adx_max: float = 25.0,
+    session_start_hour: int | None = None,
+    session_end_hour: int | None = None,
+    use_session_filter: bool | None = None,
     state_path: Path = DEFAULT_STATE_PATH,
     log_path: Path = DEFAULT_LOG_PATH,
     python_executable: str | None = None,
@@ -310,7 +380,12 @@ def start_auto_optimize_job(
     global _ACTIVE_THREAD
     clean_ratios = [str(r).strip() for r in rr_ratios if str(r).strip() in VALID_RR_RATIOS]
     if not clean_ratios:
-        raise ValueError("Pilih minimal satu rasio Risk-Reward (mis. 1.5:1, 2:1, 3:1, 4:1).")
+        raise ValueError("Pilih minimal satu rasio Risk-Reward (mis. 1:1, 1.5:1, 2:1, 3:1).")
+    eff_session_mode = resolve_session_mode(
+        use_session_filter=use_session_filter,
+        session_start_hour=session_start_hour,
+        session_end_hour=session_end_hour,
+    )
     clean = validate_training_config(
         TrainingConfig(
             instrument=instrument,
@@ -318,8 +393,13 @@ def start_auto_optimize_job(
             feature_set_version=feature_set_version,
             model_version="auto-optimize",
             model_type="lightgbm",
+            strategy_mode=strategy_mode,
+            ranging_adx_max=ranging_adx_max,
             use_multitf=use_multitf,
             time_horizon=time_horizon,
+            session_start_hour=session_start_hour,
+            session_end_hour=session_end_hour,
+            use_session_filter=use_session_filter,
             run_features=refresh_features,
             run_training=True,
             run_backtest=False,
@@ -355,11 +435,21 @@ def start_auto_optimize_job(
         "--feature-set-version", clean.feature_set_version,
         "--time-horizon", str(clean.time_horizon),
         "--rr-ratios", *clean_ratios,
+        "--strategy-mode", clean.strategy_mode,
+        "--ranging-adx-max", f"{clean.ranging_adx_max:.1f}",
+        "--session-mode", eff_session_mode,
         "--store",
         "--report", str(summary_path).replace("\\", "/"),
     ]
     if clean.use_multitf:
         opt_cmd.append("--use-multitf")
+    if clean.session_start_hour is not None and clean.session_end_hour is not None:
+        opt_cmd.extend([
+            "--session-start-hour", str(clean.session_start_hour),
+            "--session-end-hour", str(clean.session_end_hour),
+        ])
+    elif clean.timeframe in SESSION_FILTERED_TIMEFRAMES:
+        opt_cmd.append("--no-session-filter")
     commands.append((
         "auto_optimize",
         "Walk-Forward Auto-Tuning & Champion-Challenger",

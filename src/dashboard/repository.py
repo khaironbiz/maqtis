@@ -37,6 +37,45 @@ def get_instruments(db: Engine | None = None) -> list[dict]:
     """, db=db)
 
 
+DISPLAY_TIMEFRAMES = ("D1", "H4", "H1", "M30", "M15")
+
+
+def get_instrument_timeframe_counts(
+    timeframes: tuple[str, ...] = DISPLAY_TIMEFRAMES,
+    db: Engine | None = None,
+) -> list[dict]:
+    rows = _read("""
+        SELECT i.code, i.broker_symbol, i.asset_class, i.enabled,
+               c.timeframe, COUNT(c.candle_id) AS bar_count
+        FROM instruments i
+        LEFT JOIN market_candles c ON c.instrument_id = i.instrument_id
+        GROUP BY i.instrument_id, i.code, i.broker_symbol, i.asset_class, i.enabled, c.timeframe
+        ORDER BY i.code
+    """, db=db)
+
+    grouped: dict[str, dict] = {}
+    for row in rows:
+        code = str(row["code"])
+        entry = grouped.get(code)
+        if entry is None:
+            entry = {
+                "instrument": code,
+                "broker_symbol": row.get("broker_symbol") or code,
+                "asset_class": row.get("asset_class") or "",
+                "enabled": bool(row.get("enabled")),
+                **{tf: 0 for tf in timeframes},
+            }
+            grouped[code] = entry
+        tf = row.get("timeframe")
+        if tf in timeframes:
+            entry[tf] = int(row.get("bar_count") or 0)
+
+    result: list[dict] = []
+    for index, entry in enumerate(grouped.values(), start=1):
+        result.append({"no": index, **entry})
+    return result
+
+
 def get_timeframes(instrument: str, db: Engine | None = None) -> list[str]:
     rows = _read("""
         SELECT DISTINCT c.timeframe

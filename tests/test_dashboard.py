@@ -224,3 +224,40 @@ def test_repository_reads_backtest_reports_by_instrument_and_timeframe(dashboard
 
     all_tf = repository.get_backtest_reports("XAUUSD", None, db=dashboard_db)
     assert len(all_tf) == 2
+
+
+def test_repository_reads_instrument_timeframe_counts(dashboard_db):
+    with dashboard_db.begin() as connection:
+        connection.execute(text("""
+            INSERT INTO instruments VALUES
+                (2, 'EURUSD', 'EURUSD', 'FX', 0),
+                (3, 'GBPUSD', 'GBPUSD.a', 'FX', 0)
+        """))
+        connection.execute(text("""
+            INSERT INTO market_candles VALUES
+                (3, 1, 'D1', '2026-12-09 00:00:00+00:00', 100, 105, 99, 104, 500, 0, 20),
+                (4, 1, 'H4', '2026-12-10 04:00:00+00:00', 100, 102, 99, 101, 200, 0, 20),
+                (5, 1, 'H1', '2026-12-10 09:00:00+00:00', 100, 102, 99, 101, 100, 0, 20),
+                (6, 1, 'M30', '2026-12-10 09:30:00+00:00', 100, 102, 99, 101, 80, 0, 20),
+                (7, 2, 'H1', '2026-12-10 09:00:00+00:00', 1.1, 1.2, 1.0, 1.15, 90, 0, 10)
+        """))
+
+    rows = repository.get_instrument_timeframe_counts(db=dashboard_db)
+    assert [row["no"] for row in rows] == [1, 2, 3]
+    assert [row["instrument"] for row in rows] == ["EURUSD", "GBPUSD", "XAUUSD"]
+
+    eurusd, gbpusd, xauusd = rows
+    assert eurusd["D1"] == 0
+    assert eurusd["H4"] == 0
+    assert eurusd["H1"] == 1
+    assert eurusd["M30"] == 0
+    assert eurusd["M15"] == 0
+
+    assert gbpusd["broker_symbol"] == "GBPUSD.a"
+    assert all(gbpusd[tf] == 0 for tf in ("D1", "H4", "H1", "M30", "M15"))
+
+    assert xauusd["D1"] == 1
+    assert xauusd["H4"] == 1
+    assert xauusd["H1"] == 1
+    assert xauusd["M30"] == 1
+    assert xauusd["M15"] == 2

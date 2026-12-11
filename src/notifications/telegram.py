@@ -8,6 +8,7 @@ from urllib import request as urllib_request
 import joblib
 import pandas as pd
 
+from src.backtest.engine import default_session_hours, is_in_session
 from src.config import settings
 from src.db import load_feature_frames
 from src.features.indicators import add_basic_features
@@ -125,6 +126,23 @@ def evaluate_latest_signal(
         direction = str(model.predict(latest[features])[0])
 
     row = latest.iloc[0]
+    candle_ts = pd.Timestamp(row["candle_time"])
+    if candle_ts.tzinfo is None:
+        candle_ts = candle_ts.tz_localize("UTC")
+    else:
+        candle_ts = candle_ts.tz_convert("UTC")
+
+    if "session_start_hour" in payload or "session_end_hour" in payload:
+        session_start = payload.get("session_start_hour")
+        session_end = payload.get("session_end_hour")
+    else:
+        session_start, session_end = default_session_hours(timeframe)
+
+    session_filtered = False
+    if direction in ("BUY", "SELL") and not is_in_session(candle_ts, session_start, session_end):
+        direction = "FLAT"
+        session_filtered = True
+
     entry = float(row["close"])
     atr = float(row["atr_14"]) if pd.notna(row.get("atr_14")) else 0.0
     target_m = float(payload.get("target_atr_multiple", 2.0) or 2.0)
@@ -144,11 +162,6 @@ def evaluate_latest_signal(
         str(col): float(probs[col].iloc[0])
         for col in probs.columns
     }
-    candle_ts = pd.Timestamp(row["candle_time"])
-    if candle_ts.tzinfo is None:
-        candle_ts = candle_ts.tz_localize("UTC")
-    else:
-        candle_ts = candle_ts.tz_convert("UTC")
 
     return {
         "instrument": instrument.upper(),
@@ -158,6 +171,9 @@ def evaluate_latest_signal(
         "confidence_threshold": threshold,
         "target_atr_multiple": target_m,
         "stop_atr_multiple": stop_m,
+        "session_start_hour": session_start,
+        "session_end_hour": session_end,
+        "session_filtered": session_filtered,
         "candle_time": candle_ts.isoformat(),
         "direction": direction,
         "entry_price": entry,

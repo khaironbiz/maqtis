@@ -121,3 +121,84 @@ class MT5Client:
         if tick is None:
             raise RuntimeError(f"symbol_info_tick failed: {self._mt5.last_error()}")
         return tick
+
+    def _resolve_filling_mode(self, symbol_info) -> int:
+        filling_mode = int(getattr(symbol_info, "filling_mode", 0) or 0)
+        fok_flag = int(getattr(self._mt5, "SYMBOL_FILLING_FOK", 1))
+        ioc_flag = int(getattr(self._mt5, "SYMBOL_FILLING_IOC", 2))
+        if filling_mode & ioc_flag:
+            return int(getattr(self._mt5, "ORDER_FILLING_IOC", 1))
+        if filling_mode & fok_flag:
+            return int(getattr(self._mt5, "ORDER_FILLING_FOK", 0))
+        return int(getattr(self._mt5, "ORDER_FILLING_RETURN", 2))
+
+    def submit_market_order(
+        self,
+        *,
+        symbol: str,
+        side: str,
+        volume: float,
+        stop_loss: float,
+        take_profit: float | None = None,
+        deviation: int = 20,
+        magic: int = 260400,
+        comment: str = "MAQTIS_AUTO",
+        demo_only: bool = True,
+    ) -> dict:
+        side_upper = str(side).upper()
+        if side_upper not in ("BUY", "SELL"):
+            raise ValueError(f"Unsupported order side: {side!r}")
+        if demo_only and not self.is_demo_account():
+            raise RuntimeError(
+                "Auto-trade diblokir: akun MT5 terhubung bukan akun Demo."
+            )
+
+        info = self.symbol_info(symbol)
+        tick = self.tick(symbol)
+        price = float(tick.ask if side_upper == "BUY" else tick.bid)
+        if price <= 0:
+            raise RuntimeError(f"Invalid live quote price for {symbol}: {price}")
+
+        order_type = (
+            self._mt5.ORDER_TYPE_BUY
+            if side_upper == "BUY"
+            else self._mt5.ORDER_TYPE_SELL
+        )
+        request = {
+            "action": self._mt5.TRADE_ACTION_DEAL,
+            "symbol": symbol,
+            "volume": float(volume),
+            "type": order_type,
+            "price": price,
+            "sl": float(stop_loss),
+            "deviation": int(deviation),
+            "magic": int(magic),
+            "comment": str(comment)[:31],
+            "type_time": self._mt5.ORDER_TIME_GTC,
+            "type_filling": self._resolve_filling_mode(info),
+        }
+        if take_profit is not None:
+            request["tp"] = float(take_profit)
+
+        result = self._mt5.order_send(request)
+        if result is None:
+            raise RuntimeError(f"MT5 order_send returned None: {self._mt5.last_error()}")
+
+        retcode = int(getattr(result, "retcode", -1))
+        done_codes = {
+            int(getattr(self._mt5, "TRADE_RETCODE_DONE", 10009)),
+            int(getattr(self._mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010)),
+        }
+        return {
+            "ok": retcode in done_codes,
+            "retcode": retcode,
+            "order": getattr(result, "order", None),
+            "deal": getattr(result, "deal", None),
+            "volume": float(getattr(result, "volume", volume) or volume),
+            "price": float(getattr(result, "price", price) or price),
+            "requested_price": price,
+            "stop_loss": float(stop_loss),
+            "take_profit": float(take_profit) if take_profit is not None else None,
+            "comment": str(getattr(result, "comment", "") or ""),
+            "request": request,
+        }

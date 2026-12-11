@@ -84,3 +84,26 @@ def test_start_training_job_runs_and_records_status(tmp_path, monkeypatch):
     assert status["status"] == "completed"
     assert status["stages"][0]["status"] == "done"
     assert "stage ok" in read_training_log(log_path)
+
+
+def test_session_filter_defaults_for_m15_m30_and_cli_flags():
+    m15_clean = validate_training_config(TrainingConfig(instrument="XAUUSD", timeframe="M15"))
+    m30_clean = validate_training_config(TrainingConfig(instrument="XAUUSD", timeframe="M30"))
+    h4_clean = validate_training_config(TrainingConfig(instrument="XAUUSD", timeframe="H4"))
+
+    assert (m15_clean.session_start_hour, m15_clean.session_end_hour) == (7, 19)
+    assert (m30_clean.session_start_hour, m30_clean.session_end_hour) == (7, 19)
+    assert (h4_clean.session_start_hour, h4_clean.session_end_hour) == (None, None)
+
+    cmds_m15 = build_training_commands(TrainingConfig(instrument="XAUUSD", timeframe="M15"), python_executable="python")
+    assert "--session-start-hour" in cmds_m15[1][2]
+    assert "--session-end-hour" in cmds_m15[1][2]
+    assert "--session-start-hour" in cmds_m15[2][2]
+
+    cmds_disabled = build_training_commands(
+        TrainingConfig(instrument="XAUUSD", timeframe="M30", use_session_filter=False),
+        python_executable="python",
+    )
+    assert "--no-session-filter" in cmds_disabled[1][2]
+    assert "--no-session-filter" in cmds_disabled[2][2]
+

@@ -3,6 +3,59 @@ import numpy as np
 import pandas as pd
 
 
+SESSION_FILTERED_TIMEFRAMES = ("M15", "M30")
+DEFAULT_INTRADAY_SESSION_HOURS = (7, 19)  # 07:00 - 18:59 UTC (London + New York)
+DEFAULT_RANGING_SESSION_HOURS = (19, 7)  # 19:00 - 06:59 UTC (Post-NY + Asia)
+
+
+def default_session_hours(
+    timeframe: str | None,
+    strategy_mode: str = "trend",
+) -> tuple[int | None, int | None]:
+    tf = (timeframe or "").strip().upper()
+    if tf in SESSION_FILTERED_TIMEFRAMES:
+        mode = (strategy_mode or "trend").strip().lower()
+        if mode in ("ranging", "sideway", "sideways", "range", "mean_reversion", "mean-reversion"):
+            return DEFAULT_RANGING_SESSION_HOURS
+        return DEFAULT_INTRADAY_SESSION_HOURS
+    return (None, None)
+
+
+def is_in_session(
+    timestamp,
+    session_start_hour: int | None,
+    session_end_hour: int | None,
+) -> bool:
+    if session_start_hour is None or session_end_hour is None:
+        return True
+    ts = pd.Timestamp(timestamp)
+    if ts.tzinfo is None:
+        ts = ts.tz_localize("UTC")
+    else:
+        ts = ts.tz_convert("UTC")
+    hour = int(ts.hour)
+    start = int(session_start_hour) % 24
+    end = int(session_end_hour) % 24
+    if start == end:
+        return True
+    if start < end:
+        return start <= hour < end
+    return hour >= start or hour < end
+
+
+def filter_frame_by_session(
+    df: pd.DataFrame,
+    session_start_hour: int | None,
+    session_end_hour: int | None,
+    *,
+    time_column: str = "candle_time",
+) -> pd.DataFrame:
+    if df.empty or session_start_hour is None or session_end_hour is None or time_column not in df.columns:
+        return df
+    mask = df[time_column].map(lambda ts: is_in_session(ts, session_start_hour, session_end_hour))
+    return df[mask].copy()
+
+
 def calculate_metrics(trades: list[dict], initial_equity: float, candles: int) -> dict:
     if not trades:
         return {
@@ -87,6 +140,8 @@ def run_backtest(
     time_horizon: int = 16,
     target_atr_multiple: float = 2.0,
     stop_atr_multiple: float = 1.0,
+    session_start_hour: int | None = None,
+    session_end_hour: int | None = None,
 ) -> dict:
     if df.empty:
         return {"metrics": calculate_metrics([], initial_equity, 0), "trades": []}
@@ -104,6 +159,9 @@ def run_backtest(
         timestamp = pd.Timestamp(candles.iloc[i]["candle_time"])
         direction = signal_map.get(timestamp, "FLAT")
         if direction not in ("BUY", "SELL") or i + 1 >= len(candles):
+            i += 1
+            continue
+        if not is_in_session(timestamp, session_start_hour, session_end_hour):
             i += 1
             continue
 

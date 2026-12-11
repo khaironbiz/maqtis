@@ -5,6 +5,11 @@ from pathlib import Path
 import joblib
 import pandas as pd
 
+from src.backtest.engine import (
+    DEFAULT_INTRADAY_SESSION_HOURS,
+    DEFAULT_RANGING_SESSION_HOURS,
+    default_session_hours,
+)
 from src.backtest.phase4 import get_instrument_specs
 from src.db import (
     load_feature_frames,
@@ -13,6 +18,13 @@ from src.db import (
 )
 from src.features.indicators import add_basic_features
 from src.labeling.triple_barrier import add_triple_barrier_labels, chronological_split
+from src.models.ranging import (
+    DEFAULT_RANGING_ADX_MAX,
+    VALID_STRATEGY_MODES,
+    apply_ranging_regime_filter,
+    ensure_ranging_features,
+    normalize_strategy_mode,
+)
 from src.models.training import (
     SUPPORTED_MODEL_TYPES,
     apply_confidence_threshold,
@@ -53,7 +65,13 @@ def run_phase3(
     model_type: str = "logistic",
     use_multitf: bool = False,
     confidence_threshold: float | None = 0.0,
+    session_start_hour: int | None = None,
+    session_end_hour: int | None = None,
+    use_session_filter: bool | None = None,
+    strategy_mode: str = "trend",
+    ranging_adx_max: float = DEFAULT_RANGING_ADX_MAX,
 ) -> dict:
+    mode = normalize_strategy_mode(strategy_mode)
     frame = load_feature_frames(instrument, timeframe, feature_set_version)
     if frame.empty:
         return {
@@ -62,6 +80,19 @@ def run_phase3(
             "row_count": 0,
             "error": "No candle or feature rows found",
         }
+    if mode == "ranging":
+        frame = ensure_ranging_features(frame)
+
+    if use_session_filter is False:
+        eff_session_start, eff_session_end = None, None
+    elif session_start_hour is not None and session_end_hour is not None:
+        eff_session_start, eff_session_end = int(session_start_hour), int(session_end_hour)
+    elif use_session_filter is True:
+        eff_session_start, eff_session_end = (
+            DEFAULT_RANGING_SESSION_HOURS if mode == "ranging" else DEFAULT_INTRADAY_SESSION_HOURS
+        )
+    else:
+        eff_session_start, eff_session_end = default_session_hours(timeframe, mode)
 
     labeled = prepare_phase3_frame(
         frame,
@@ -81,6 +112,10 @@ def run_phase3(
         target_atr_multiple=target_atr_multiple,
         stop_atr_multiple=stop_atr_multiple,
         time_horizon=time_horizon,
+        session_start_hour=eff_session_start,
+        session_end_hour=eff_session_end,
+        strategy_mode=mode,
+        ranging_adx_max=ranging_adx_max,
     )
 
     model_payload = joblib.load(artifact_path)
@@ -96,8 +131,12 @@ def run_phase3(
         "timeframe": timeframe,
         "feature_set_version": feature_set_version,
         "model_type": model_type,
+        "strategy_mode": mode,
+        "ranging_adx_max": float(ranging_adx_max),
         "use_multitf": use_multitf,
         "confidence_threshold": eff_threshold,
+        "session_start_hour": eff_session_start,
+        "session_end_hour": eff_session_end,
         "row_count": int(len(labeled)),
         "label_counts": label_counts,
         "label_parameters": {
@@ -111,7 +150,8 @@ def run_phase3(
     if store:
         training_start = pd.Timestamp(training["training_range"][0])
         training_end = pd.Timestamp(training["training_range"][1])
-        model_name = f"breakout_{model_type}" if model_type != "logistic" else "breakout_baseline"
+        prefix = "ranging" if mode == "ranging" else "breakout"
+        model_name = f"{prefix}_{model_type}" if model_type != "logistic" else f"{prefix}_baseline"
         model_id = persist_model_run(
             instrument_code=instrument,
             timeframe=timeframe,
@@ -123,6 +163,8 @@ def run_phase3(
             training_end=training_end.to_pydatetime(),
             validation_metrics={
                 "model_type": model_type,
+                "strategy_mode": mode,
+                "ranging_adx_max": float(ranging_adx_max),
                 "use_multitf": use_multitf,
                 "confidence_threshold": eff_threshold,
                 "validation": training["validation_metrics"],
@@ -137,9 +179,12 @@ def run_phase3(
         for column in probability_frame.columns:
             test[f"probability_{column}"] = probability_frame[column].values
         if eff_threshold > 0:
-            test["predicted_label"] = apply_confidence_threshold(probability_frame, eff_threshold).values
+            pred_series = apply_confidence_threshold(probability_frame, eff_threshold)
         else:
-            test["predicted_label"] = model.predict(test[features])
+            pred_series = pd.Series(model.predict(test[features]), index=test.index)
+        if mode == "ranging":
+            pred_series = apply_ranging_regime_filter(pred_series, test, adx_max=ranging_adx_max)
+        test["predicted_label"] = pred_series.values
         test["barrier_hit"] = test["barrier_hit"].astype(object)
         persisted = persist_predictions(
             model_id,
@@ -169,6 +214,11 @@ def main():
         default=0.0,
         help="0.0 = auto-tune on validation set; >0 = fixed directional probability threshold",
     )
+    parser.add_argument("--session-start-hour", type=int, default=None, help="UTC start hour (inclusive) for session filter")
+    parser.add_argument("--session-end-hour", type=int, default=None, help="UTC end hour (exclusive) for session filter")
+    parser.add_argument("--no-session-filter", action="store_true", help="Disable default session filter for M15/M30")
+    parser.add_argument("--strategy-mode", choices=VALID_STRATEGY_MODES, default="trend")
+    parser.add_argument("--ranging-adx-max", type=float, default=DEFAULT_RANGING_ADX_MAX)
     parser.add_argument("--store", action="store_true")
     parser.add_argument("--report", help="Optional path for JSON report")
     args = parser.parse_args()
@@ -185,6 +235,11 @@ def main():
         model_type=args.model_type,
         use_multitf=args.use_multitf,
         confidence_threshold=args.confidence_threshold,
+        session_start_hour=args.session_start_hour,
+        session_end_hour=args.session_end_hour,
+        use_session_filter=(False if args.no_session_filter else None),
+        strategy_mode=args.strategy_mode,
+        ranging_adx_max=args.ranging_adx_max,
     )
     text = json.dumps(report, indent=2, default=str)
     print(text)

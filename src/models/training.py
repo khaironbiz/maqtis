@@ -11,6 +11,14 @@ from sklearn.preprocessing import LabelEncoder, StandardScaler
 from sklearn.utils.class_weight import compute_sample_weight
 
 from src.labeling.triple_barrier import chronological_split
+from src.models.ranging import (
+    DEFAULT_RANGING_ADX_MAX,
+    RANGING_FEATURE_COLUMNS,
+    apply_ranging_regime_filter,
+    ensure_ranging_features,
+    is_ranging_regime,
+    normalize_strategy_mode,
+)
 
 
 STATIONARY_FEATURE_COLUMNS = [
@@ -81,9 +89,17 @@ class StringLabelXGBClassifier(BaseEstimator, ClassifierMixin):
         return self._clf.predict_proba(X)
 
 
-def select_feature_columns(df: pd.DataFrame, *, use_multitf: bool = False) -> list[str]:
-    # Prefer scale-invariant stationary features when present; fallback to legacy columns.
-    if "atr_pct" in df.columns and "close_vs_ema20_atr" in df.columns:
+def select_feature_columns(
+    df: pd.DataFrame,
+    *,
+    use_multitf: bool = False,
+    strategy_mode: str = "trend",
+) -> list[str]:
+    mode = normalize_strategy_mode(strategy_mode)
+    # Prefer ranging/mean-reversion features when strategy_mode == "ranging".
+    if mode == "ranging" and "bb_pct_b" in df.columns:
+        pool = RANGING_FEATURE_COLUMNS
+    elif "atr_pct" in df.columns and "close_vs_ema20_atr" in df.columns:
         pool = STATIONARY_FEATURE_COLUMNS
     else:
         pool = DEFAULT_FEATURE_COLUMNS
@@ -192,15 +208,27 @@ def tune_confidence_threshold(
     target_atr_multiple: float = 2.0,
     stop_atr_multiple: float = 1.0,
     time_horizon: int = 16,
+    session_start_hour: int | None = None,
+    session_end_hour: int | None = None,
+    strategy_mode: str = "trend",
+    ranging_adx_max: float = DEFAULT_RANGING_ADX_MAX,
 ) -> dict:
     """Select the confidence threshold with highest validation expectancy (or profit factor) with >= min_trades."""
     from src.backtest.engine import run_backtest
 
+    mode = normalize_strategy_mode(strategy_mode)
     evaluations = []
     for threshold in candidates:
+        directions = apply_confidence_threshold(probabilities, threshold)
+        if mode == "ranging":
+            directions = apply_ranging_regime_filter(
+                directions,
+                validation_df,
+                adx_max=ranging_adx_max,
+            )
         signals = pd.DataFrame({
             "candle_time": validation_df["candle_time"].reset_index(drop=True),
-            "direction": apply_confidence_threshold(probabilities, threshold).reset_index(drop=True),
+            "direction": directions.reset_index(drop=True),
         })
         result = run_backtest(
             validation_df,
@@ -212,6 +240,8 @@ def tune_confidence_threshold(
             target_atr_multiple=target_atr_multiple,
             stop_atr_multiple=stop_atr_multiple,
             time_horizon=time_horizon,
+            session_start_hour=session_start_hour,
+            session_end_hour=session_end_hour,
         )
         metrics = result["metrics"]
         evaluations.append({
@@ -253,17 +283,28 @@ def train_chronological_baseline(
     target_atr_multiple: float = 2.0,
     stop_atr_multiple: float = 1.0,
     time_horizon: int = 16,
+    session_start_hour: int | None = None,
+    session_end_hour: int | None = None,
+    strategy_mode: str = "trend",
+    ranging_adx_max: float = DEFAULT_RANGING_ADX_MAX,
 ) -> dict:
     if df.empty:
         raise ValueError("Cannot train on an empty dataframe")
 
-    features = feature_columns or select_feature_columns(df, use_multitf=use_multitf)
+    mode = normalize_strategy_mode(strategy_mode)
+    work_df = ensure_ranging_features(df) if mode == "ranging" else df
+
+    features = feature_columns or select_feature_columns(
+        work_df,
+        use_multitf=use_multitf,
+        strategy_mode=mode,
+    )
     if not features:
         raise ValueError("No model feature columns are available")
-    if "label" not in df.columns:
+    if "label" not in work_df.columns:
         raise ValueError("Labeled dataframe is required")
 
-    labeled = df.dropna(subset=["label"]).copy()
+    labeled = work_df.dropna(subset=["label"]).copy()
     splits = chronological_split(labeled)
     train = splits["train"]
     validation = splits["validation"]
@@ -274,8 +315,22 @@ def train_chronological_baseline(
     if train["label"].nunique() < 2:
         raise ValueError("Training split needs at least two label classes")
 
+    train_fit = train
+    if session_start_hour is not None and session_end_hour is not None:
+        from src.backtest.engine import filter_frame_by_session
+
+        filtered_train = filter_frame_by_session(train_fit, session_start_hour, session_end_hour)
+        if len(filtered_train) >= 50 and filtered_train["label"].nunique() >= 2:
+            train_fit = filtered_train
+
+    if mode == "ranging":
+        regime_mask = is_ranging_regime(train_fit, adx_max=ranging_adx_max)
+        ranging_train = train_fit[regime_mask]
+        if len(ranging_train) >= 50 and ranging_train["label"].nunique() >= 2:
+            train_fit = ranging_train
+
     model = build_classifier(model_type)
-    model.fit(train[features], train["label"])
+    model.fit(train_fit[features], train_fit["label"])
 
     def evaluate(split):
         predictions = model.predict(split[features])
@@ -321,6 +376,10 @@ def train_chronological_baseline(
             target_atr_multiple=target_atr_multiple,
             stop_atr_multiple=stop_atr_multiple,
             time_horizon=time_horizon,
+            session_start_hour=session_start_hour,
+            session_end_hour=session_end_hour,
+            strategy_mode=mode,
+            ranging_adx_max=ranging_adx_max,
         )
         effective_threshold = threshold_tuning["selected_threshold"]
 
@@ -331,11 +390,15 @@ def train_chronological_baseline(
         joblib.dump({
             "model": model,
             "model_type": model_type,
+            "strategy_mode": mode,
+            "ranging_adx_max": float(ranging_adx_max),
             "use_multitf": use_multitf,
             "confidence_threshold": effective_threshold,
             "target_atr_multiple": target_atr_multiple,
             "stop_atr_multiple": stop_atr_multiple,
             "time_horizon": time_horizon,
+            "session_start_hour": session_start_hour,
+            "session_end_hour": session_end_hour,
             "feature_columns": features,
             "feature_set_version": "v1-basic-multitf",
             "training_range": [
@@ -348,8 +411,12 @@ def train_chronological_baseline(
     result = {
         "artifact_uri": artifact_uri,
         "model_type": model_type,
+        "strategy_mode": mode,
+        "ranging_adx_max": float(ranging_adx_max),
         "use_multitf": use_multitf,
         "confidence_threshold": effective_threshold,
+        "session_start_hour": session_start_hour,
+        "session_end_hour": session_end_hour,
         "feature_columns": features,
         "classes": [str(value) for value in model.classes_.tolist()],
         "training_range": [

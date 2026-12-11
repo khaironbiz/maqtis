@@ -8,7 +8,13 @@ import joblib
 import numpy as np
 import pandas as pd
 
-from src.backtest.engine import run_backtest
+from src.backtest.engine import (
+    DEFAULT_INTRADAY_SESSION_HOURS,
+    DEFAULT_RANGING_SESSION_HOURS,
+    default_session_hours,
+    filter_frame_by_session,
+    run_backtest,
+)
 from src.backtest.phase4 import get_instrument_specs, rule_baseline
 from src.dashboard.repository import get_backtest_reports
 from src.db import (
@@ -19,6 +25,16 @@ from src.db import (
 )
 from src.features.indicators import add_basic_features
 from src.labeling.triple_barrier import add_triple_barrier_labels, chronological_split
+from src.models.naming import build_model_version
+from src.models.ranging import (
+    DEFAULT_RANGING_ADX_MAX,
+    VALID_STRATEGY_MODES,
+    apply_ranging_regime_filter,
+    ensure_ranging_features,
+    is_ranging_regime,
+    normalize_strategy_mode,
+    ranging_rule_baseline,
+)
 from src.models.training import (
     apply_confidence_threshold,
     build_classifier,
@@ -145,9 +161,16 @@ def evaluate_candidate_walk_forward(
     thresholds: tuple[float, ...] = DEFAULT_THRESHOLDS,
     n_folds: int = 3,
     embargo_rows: int = 16,
+    session_start_hour: int | None = None,
+    session_end_hour: int | None = None,
+    strategy_mode: str = "trend",
+    ranging_adx_max: float = DEFAULT_RANGING_ADX_MAX,
 ) -> CandidateResult:
+    mode = normalize_strategy_mode(strategy_mode)
     clean = labeled_df.dropna(subset=["label"]).copy()
-    features = select_feature_columns(clean, use_multitf=use_multitf)
+    if mode == "ranging":
+        clean = ensure_ranging_features(clean)
+    features = select_feature_columns(clean, use_multitf=use_multitf, strategy_mode=mode)
     folds = walk_forward_folds(clean, n_folds=n_folds, embargo_rows=embargo_rows)
     if not folds or not features:
         return CandidateResult(
@@ -166,10 +189,20 @@ def evaluate_candidate_walk_forward(
 
     fold_predictions: list[tuple[pd.DataFrame, pd.DataFrame]] = []
     for train_fold, val_fold in folds:
-        if train_fold["label"].nunique() < 2:
+        fit_fold = train_fold
+        if session_start_hour is not None and session_end_hour is not None:
+            filtered = filter_frame_by_session(fit_fold, session_start_hour, session_end_hour)
+            if len(filtered) >= 50 and filtered["label"].nunique() >= 2:
+                fit_fold = filtered
+        if mode == "ranging":
+            regime_mask = is_ranging_regime(fit_fold, adx_max=ranging_adx_max)
+            ranging_fold = fit_fold[regime_mask]
+            if len(ranging_fold) >= 50 and ranging_fold["label"].nunique() >= 2:
+                fit_fold = ranging_fold
+        if fit_fold["label"].nunique() < 2:
             continue
         clf = build_classifier(model_type)
-        clf.fit(train_fold[features], train_fold["label"])
+        clf.fit(fit_fold[features], fit_fold["label"])
         probs = predict_probabilities(clf, val_fold, features)
         fold_predictions.append((val_fold, probs))
 
@@ -183,9 +216,12 @@ def evaluate_candidate_walk_forward(
         max_dd = 0.0
 
         for val_fold, probs in fold_predictions:
+            directions = apply_confidence_threshold(probs, threshold)
+            if mode == "ranging":
+                directions = apply_ranging_regime_filter(directions, val_fold, adx_max=ranging_adx_max)
             signals = pd.DataFrame({
                 "candle_time": val_fold["candle_time"].reset_index(drop=True),
-                "direction": apply_confidence_threshold(probs, threshold).reset_index(drop=True),
+                "direction": directions.reset_index(drop=True),
             })
             res = run_backtest(
                 val_fold,
@@ -197,6 +233,8 @@ def evaluate_candidate_walk_forward(
                 target_atr_multiple=target_atr_multiple,
                 stop_atr_multiple=stop_atr_multiple,
                 time_horizon=time_horizon,
+                session_start_hour=session_start_hour,
+                session_end_hour=session_end_hour,
             )
             m = res["metrics"]
             total_trades += int(m["trade_count"])
@@ -322,12 +360,32 @@ def run_auto_optimize(
     use_multitf: bool = True,
     store: bool = True,
     candidate_grid: tuple[dict, ...] = DEFAULT_CANDIDATE_GRID,
+    session_start_hour: int | None = None,
+    session_end_hour: int | None = None,
+    use_session_filter: bool | None = None,
+    session_mode: str | None = None,
+    strategy_mode: str = "trend",
+    ranging_adx_max: float = DEFAULT_RANGING_ADX_MAX,
 ) -> dict:
+    mode = normalize_strategy_mode(strategy_mode)
     frame = load_feature_frames(instrument, timeframe, feature_set_version)
     if frame.empty:
         return {"error": "No candle or feature rows found", "instrument": instrument, "timeframe": timeframe}
     if "atr_pct" not in frame.columns or "atr_14" not in frame.columns:
         frame = add_basic_features(frame)
+    if mode == "ranging":
+        frame = ensure_ranging_features(frame)
+
+    if use_session_filter is False:
+        eff_session_start, eff_session_end = None, None
+    elif session_start_hour is not None and session_end_hour is not None:
+        eff_session_start, eff_session_end = int(session_start_hour), int(session_end_hour)
+    elif use_session_filter is True:
+        eff_session_start, eff_session_end = (
+            DEFAULT_RANGING_SESSION_HOURS if mode == "ranging" else DEFAULT_INTRADAY_SESSION_HOURS
+        )
+    else:
+        eff_session_start, eff_session_end = default_session_hours(timeframe, mode)
 
     specs = get_instrument_specs(instrument)
     candidates: list[CandidateResult] = []
@@ -352,14 +410,26 @@ def run_auto_optimize(
             time_horizon=time_horizon,
             use_multitf=use_multitf,
             specs=specs,
+            session_start_hour=eff_session_start,
+            session_end_hour=eff_session_end,
+            strategy_mode=mode,
+            ranging_adx_max=ranging_adx_max,
         )
         candidates.append(cand)
 
     candidates_sorted = sorted(candidates, key=lambda c: c.wf_score, reverse=True)
     winner = candidates_sorted[0]
 
-    timestamp_tag = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M")
-    model_version = f"auto-{winner.model_type}-{timestamp_tag}"
+    model_version = build_model_version(
+        instrument=instrument,
+        strategy_mode=mode,
+        timeframe=timeframe,
+        model_type=winner.model_type,
+        session_mode=session_mode,
+        use_session_filter=use_session_filter,
+        session_start_hour=session_start_hour,
+        session_end_hour=session_end_hour,
+    )
     artifact_path = Path("artifacts") / f"{instrument}_{timeframe}_{model_version}.joblib"
     report_path = Path("artifacts") / f"phase4-report-{instrument.lower()}-{timeframe.lower()}-{model_version}.json"
 
@@ -374,6 +444,10 @@ def run_auto_optimize(
         target_atr_multiple=winner.target_atr_multiple,
         stop_atr_multiple=winner.stop_atr_multiple,
         time_horizon=time_horizon,
+        session_start_hour=eff_session_start,
+        session_end_hour=eff_session_end,
+        strategy_mode=mode,
+        ranging_adx_max=ranging_adx_max,
     )
 
     # Evaluate Challenger strictly out-of-sample on final 20% Test split
@@ -384,7 +458,10 @@ def run_auto_optimize(
     test = splits["test"].copy()
     test_clean = test.dropna(subset=features, how="all").copy()
     probs = predict_probabilities(model, test_clean, features)
-    test_clean["direction"] = apply_confidence_threshold(probs, winner.best_threshold).values
+    pred_series = apply_confidence_threshold(probs, winner.best_threshold)
+    if mode == "ranging":
+        pred_series = apply_ranging_regime_filter(pred_series, test_clean, adx_max=ranging_adx_max)
+    test_clean["direction"] = pred_series.values
 
     model_bt = run_backtest(
         frame,
@@ -396,10 +473,17 @@ def run_auto_optimize(
         target_atr_multiple=winner.target_atr_multiple,
         stop_atr_multiple=winner.stop_atr_multiple,
         time_horizon=time_horizon,
+        session_start_hour=eff_session_start,
+        session_end_hour=eff_session_end,
+    )
+    rule_signals = (
+        ranging_rule_baseline(test, adx_max=ranging_adx_max)
+        if mode == "ranging"
+        else rule_baseline(test)
     )
     rule_bt = run_backtest(
         frame,
-        rule_baseline(test),
+        rule_signals,
         contract_size=specs["contract_size"],
         spread_points=specs["spread_points"],
         slippage_points=specs["slippage_points"],
@@ -407,6 +491,8 @@ def run_auto_optimize(
         target_atr_multiple=winner.target_atr_multiple,
         stop_atr_multiple=winner.stop_atr_multiple,
         time_horizon=time_horizon,
+        session_start_hour=eff_session_start,
+        session_end_hour=eff_session_end,
     )
 
     existing_reports = get_backtest_reports(instrument, timeframe)
@@ -417,6 +503,8 @@ def run_auto_optimize(
         "instrument": instrument,
         "timeframe": timeframe,
         "model_type": winner.model_type,
+        "strategy_mode": mode,
+        "ranging_adx_max": float(ranging_adx_max) if mode == "ranging" else None,
         "use_multitf": use_multitf,
         "confidence_threshold": winner.best_threshold,
         "promotion": verdict,
@@ -426,6 +514,8 @@ def run_auto_optimize(
         ],
         "assumptions": {
             "initial_equity": 10000.0,
+            "strategy_mode": mode,
+            "ranging_adx_max": float(ranging_adx_max) if mode == "ranging" else None,
             "spread_points": specs["spread_points"],
             "commission_per_contract": 0.0,
             "swap_per_contract_per_day": 0.0,
@@ -436,6 +526,8 @@ def run_auto_optimize(
             "target_atr_multiple": winner.target_atr_multiple,
             "stop_atr_multiple": winner.stop_atr_multiple,
             "confidence_threshold": winner.best_threshold,
+            "session_start_hour": eff_session_start,
+            "session_end_hour": eff_session_end,
             "intrabar_rule": "If stop and target are both touched, stop is filled first",
         },
         "model_backtest": model_bt,
@@ -451,13 +543,15 @@ def run_auto_optimize(
             instrument_code=instrument,
             timeframe=timeframe,
             feature_set_version=feature_set_version,
-            model_name=f"auto_{winner.model_type}",
+            model_name=f"{mode_prefix.replace('-', '_')}_{winner.model_type}",
             model_version=model_version,
             artifact_uri=training["artifact_uri"],
             training_start=pd.Timestamp(training["training_range"][0]).to_pydatetime(),
             training_end=pd.Timestamp(training["training_range"][1]).to_pydatetime(),
             validation_metrics={
                 "model_type": winner.model_type,
+                "strategy_mode": mode,
+                "ranging_adx_max": float(ranging_adx_max) if mode == "ranging" else None,
                 "use_multitf": use_multitf,
                 "confidence_threshold": winner.best_threshold,
                 "walk_forward": asdict(winner),
@@ -491,6 +585,8 @@ def run_auto_optimize(
     summary = {
         "instrument": instrument,
         "timeframe": timeframe,
+        "strategy_mode": mode,
+        "ranging_adx_max": float(ranging_adx_max) if mode == "ranging" else None,
         "evaluated_at": datetime.now(timezone.utc).isoformat(),
         "model_version": model_version,
         "winner": asdict(winner),
@@ -528,6 +624,17 @@ def main():
         help="Risk-reward TP:SL ATR ratios to evaluate, e.g. 1.5:1 2:1 3:1 4:1",
     )
     parser.add_argument("--use-multitf", action="store_true")
+    parser.add_argument("--session-start-hour", type=int, default=None, help="UTC start hour (inclusive) for session filter")
+    parser.add_argument("--session-end-hour", type=int, default=None, help="UTC end hour (exclusive) for session filter")
+    parser.add_argument("--no-session-filter", action="store_true", help="Disable default session filter for M15/M30")
+    parser.add_argument(
+        "--session-mode",
+        choices=("auto", "custom", "24h"),
+        default=None,
+        help="Explicit session period mode for model naming (auto=1, custom=2, 24h=3)",
+    )
+    parser.add_argument("--strategy-mode", choices=VALID_STRATEGY_MODES, default="trend")
+    parser.add_argument("--ranging-adx-max", type=float, default=DEFAULT_RANGING_ADX_MAX)
     parser.add_argument("--store", action="store_true")
     parser.add_argument("--report", help="Optional path for summary JSON")
     args = parser.parse_args()
@@ -541,6 +648,12 @@ def main():
         use_multitf=args.use_multitf,
         store=args.store,
         candidate_grid=grid,
+        session_start_hour=args.session_start_hour,
+        session_end_hour=args.session_end_hour,
+        use_session_filter=(False if args.no_session_filter else None),
+        session_mode=args.session_mode,
+        strategy_mode=args.strategy_mode,
+        ranging_adx_max=args.ranging_adx_max,
     )
     text = json.dumps(summary, indent=2, default=str)
     print(text)

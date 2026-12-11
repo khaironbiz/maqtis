@@ -381,3 +381,59 @@ def persist_backtest_report(
             "rule_metrics": json.dumps(rule_metrics or {}, default=str),
         }).scalar_one()
     return int(row_id)
+
+
+def persist_mt5_order(
+    *,
+    instrument_code: str,
+    client_order_key: str,
+    side: str,
+    order_type: str,
+    volume: float,
+    requested_price: float,
+    filled_price: float | None,
+    stop_loss: float,
+    take_profit: float | None,
+    status: str,
+    mt5_ticket: int | None = None,
+    broker_comment: str = "",
+) -> int:
+    key_uuid = uuid.uuid5(uuid.NAMESPACE_URL, str(client_order_key))
+    with engine.begin() as conn:
+        iid = conn.execute(
+            text("SELECT instrument_id FROM instruments WHERE code=:c"),
+            {"c": instrument_code},
+        ).scalar_one_or_none()
+        if iid is None:
+            raise ValueError(f"Instrument {instrument_code!r} is not registered in schema.sql")
+        order_id = conn.execute(text("""
+            INSERT INTO orders
+                (instrument_id, mt5_ticket, client_order_key, side, order_type,
+                 volume, requested_price, filled_price, stop_loss, take_profit,
+                 status, broker_comment, submitted_at)
+            VALUES
+                (:iid, :ticket, :client_key, :side, :order_type,
+                 :volume, :req_price, :fill_price, :sl, :tp,
+                 :status, :comment, NOW())
+            ON CONFLICT (client_order_key) DO UPDATE SET
+                mt5_ticket = COALESCE(EXCLUDED.mt5_ticket, orders.mt5_ticket),
+                filled_price = COALESCE(EXCLUDED.filled_price, orders.filled_price),
+                status = EXCLUDED.status,
+                broker_comment = EXCLUDED.broker_comment,
+                updated_at = NOW()
+            RETURNING order_id
+        """), {
+            "iid": iid,
+            "ticket": int(mt5_ticket) if mt5_ticket else None,
+            "client_key": key_uuid,
+            "side": str(side).upper(),
+            "order_type": str(order_type),
+            "volume": float(volume),
+            "req_price": float(requested_price),
+            "fill_price": float(filled_price) if filled_price is not None else None,
+            "sl": float(stop_loss),
+            "tp": float(take_profit) if take_profit is not None else None,
+            "status": str(status),
+            "comment": str(broker_comment),
+        }).scalar_one()
+    return int(order_id)

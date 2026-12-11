@@ -7,10 +7,22 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from src.config import settings
-from src.dashboard.formatting import candle_freshness
+from src.dashboard.formatting import (
+    build_trades_excel,
+    candle_freshness,
+    summarize_drawdowns,
+    summarize_trades_by_direction,
+)
 from src.dashboard.live_feed import read_live_quote
+from src.dashboard import auto_trade_runner
+from src.dashboard import download_runner
 from src.dashboard import repository
 from src.dashboard import training_runner
+from src.execution.auto_trader import (
+    AutoTradeConfig,
+    AutoTradeSwitch,
+    IdempotencyStore,
+)
 from src.execution.guard import PersistentKillSwitch
 from src.features.pipeline import compute_quality_report
 from src.notifications import telegram as telegram_notifier
@@ -35,7 +47,7 @@ def show_db_error(error: Exception) -> None:
     )
 
 
-def format_utc(value) -> str:
+def format_utc(value, *, include_suffix: bool = True) -> str:
     if value is None or pd.isna(value):
         return "—"
     timestamp = pd.Timestamp(value)
@@ -43,7 +55,7 @@ def format_utc(value) -> str:
         timestamp = timestamp.tz_localize("UTC")
     else:
         timestamp = timestamp.tz_convert("UTC")
-    return timestamp.strftime("%Y-%m-%d %H:%M:%S UTC")
+    return timestamp.strftime("%Y-%m-%d %H:%M:%S UTC" if include_suffix else "%Y-%m-%d %H:%M:%S")
 
 
 def show_summary(instrument: str, timeframe: str) -> None:
@@ -72,11 +84,14 @@ def show_summary(instrument: str, timeframe: str) -> None:
         st.error(f"Status kill switch tidak dapat dibaca ({type(error).__name__}).")
         kill_active = None
 
-    top = st.columns(4)
+    auto_trade_on = AutoTradeSwitch().is_enabled()
+
+    top = st.columns(5)
     top[0].metric("PostgreSQL", "Terhubung" if database_ok else "Tidak terhubung")
     top[1].metric("Mode", settings.execution_mode)
-    top[2].metric("Live execution", "OFF" if not settings.live_execution_enabled else "AKTIF")
-    top[3].metric(
+    top[2].metric("Auto-Trade Demo", "ON (DEMO)" if auto_trade_on else "OFF")
+    top[3].metric("Live execution", "OFF" if not settings.live_execution_enabled else "AKTIF")
+    top[4].metric(
         "Kill switch",
         "AKTIF" if kill_active else "OFF" if kill_active is False else "Tidak diketahui",
     )
@@ -122,6 +137,168 @@ def show_summary(instrument: str, timeframe: str) -> None:
         )
     else:
         st.info("Belum ada snapshot akun tersimpan. Jalankan rekonsiliasi demo untuk mengisinya.")
+
+
+def _render_download_status() -> None:
+    status = download_runner.read_download_status()
+    if not status:
+        st.caption("Belum ada proses unduh histori yang dijalankan dari dashboard.")
+        return
+
+    job_status = status.get("status", "unknown")
+    cfg = status.get("config") or {}
+    tfs = ", ".join(cfg.get("timeframes") or [])
+    label = f"{cfg.get('instrument', '?')} ({cfg.get('symbol', '?')}) · {tfs} · {cfg.get('years', '?')} tahun"
+
+    if job_status == "running":
+        st.info(
+            f"Mengunduh histori **{label}** — tahap saat ini: **{status.get('current_stage') or '…'}**"
+        )
+    elif job_status == "completed":
+        st.success(f"Unduh histori selesai untuk **{label}** (selesai: {format_utc(status.get('finished_at'))}).")
+    elif job_status == "failed":
+        st.error(f"Unduh histori gagal untuk **{label}**: {status.get('error') or 'Lihat log untuk detail.'}")
+    else:
+        st.warning(f"Status terakhir untuk **{label}**: {job_status}. {status.get('error') or ''}")
+
+    stage_icons = {"pending": "⏳", "running": "🔄", "done": "✅", "failed": "❌"}
+    stages = status.get("stages") or []
+    if stages:
+        cols = st.columns(len(stages))
+        for col, stage in zip(cols, stages):
+            icon = stage_icons.get(stage.get("status"), "•")
+            col.metric(stage.get("label", stage.get("key", "")), f"{icon} {str(stage.get('status', '')).upper()}")
+
+    log_text = download_runner.read_download_log()
+    if log_text:
+        with st.expander("Log proses unduh histori", expanded=(job_status in ("running", "failed"))):
+            st.code(log_text, language="text")
+
+
+def show_instruments_and_download(default_instrument: str) -> None:
+    st.header("Daftar Instrumen & Timeframe")
+    st.caption("Jumlah bar candle tersimpan di PostgreSQL untuk setiap instrumen dan timeframe.")
+
+    try:
+        rows = repository.get_instrument_timeframe_counts()
+    except Exception as error:
+        show_db_error(error)
+        return
+
+    if not rows:
+        st.info("Belum ada instrumen terdaftar di database.")
+        return
+
+    table = pd.DataFrame([
+        {
+            "No": row["no"],
+            "Instrument": row["instrument"],
+            "TF D1": row["D1"],
+            "TF H4": row["H4"],
+            "TF H1": row["H1"],
+            "TF M30": row["M30"],
+            "TF M15": row["M15"],
+        }
+        for row in rows
+    ])
+    st.dataframe(
+        table,
+        width="stretch",
+        hide_index=True,
+        column_config={
+            "No": st.column_config.NumberColumn("No", format="%d", width="small"),
+            "Instrument": st.column_config.TextColumn("Instrument"),
+            "TF D1": st.column_config.NumberColumn("TF D1", format="%d"),
+            "TF H4": st.column_config.NumberColumn("TF H4", format="%d"),
+            "TF H1": st.column_config.NumberColumn("TF H1", format="%d"),
+            "TF M30": st.column_config.NumberColumn("TF M30", format="%d"),
+            "TF M15": st.column_config.NumberColumn("TF M15", format="%d"),
+        },
+    )
+
+    st.divider()
+    st.subheader("Unduh Data Histori Timeframe (MT5)")
+    st.caption(
+        "Pilih instrumen, rentang tahun kebelakang (5, 10, 15, atau 20 tahun), dan timeframe yang ingin diunduh dari MT5 ke PostgreSQL. "
+        "Download bersifat idempotent (upsert)."
+    )
+
+    instrument_codes = [row["instrument"] for row in rows]
+    broker_map = {row["instrument"]: row["broker_symbol"] for row in rows}
+    running = download_runner.is_download_running()
+
+    c1, c2, c3 = st.columns([1.4, 1.6, 1.4])
+    selected_instrument = c1.selectbox(
+        "Instrument",
+        instrument_codes,
+        index=(instrument_codes.index(default_instrument) if default_instrument in instrument_codes else 0),
+        key="dl_instrument",
+    )
+    broker_symbol = c2.text_input(
+        "Simbol broker MT5",
+        value=broker_map.get(selected_instrument, selected_instrument),
+        key=f"dl_broker_symbol_{selected_instrument}",
+        help="Sesuaikan dengan nama simbol persis di terminal MT5 (mis. XAUUSD, XAUUSD.a, NAS100).",
+    )
+    selected_years = c3.selectbox(
+        "Rentang histori",
+        list(download_runner.VALID_DOWNLOAD_YEARS),
+        index=0,
+        format_func=lambda y: f"{y} tahun kebelakang",
+        key="dl_years",
+    )
+
+    selected_tfs = st.multiselect(
+        "Timeframe yang diunduh",
+        list(download_runner.DISPLAY_TIMEFRAMES),
+        default=list(download_runner.DISPLAY_TIMEFRAMES),
+        key="dl_timeframes",
+    )
+
+    if st.button(
+        f"Unduh Histori ({selected_years} Tahun)" if not running else "Proses unduh sedang berjalan…",
+        type="primary",
+        disabled=running,
+    ):
+        try:
+            cfg = download_runner.DownloadConfig(
+                instrument=selected_instrument,
+                symbol=broker_symbol,
+                timeframes=tuple(selected_tfs),
+                years=int(selected_years),
+            )
+            download_runner.start_download_job(cfg)
+            st.rerun()
+        except (ValueError, RuntimeError) as error:
+            st.error(str(error))
+
+    try:
+        preview_cmd = download_runner.build_cli_preview(
+            download_runner.DownloadConfig(
+                instrument=selected_instrument,
+                symbol=broker_symbol or selected_instrument,
+                timeframes=tuple(selected_tfs or download_runner.DISPLAY_TIMEFRAMES),
+                years=int(selected_years),
+            )
+        )
+        with st.expander("Perintah CLI (PowerShell Windows — jika dashboard berjalan di Docker Linux)", expanded=False):
+            st.code(preview_cmd, language="powershell")
+    except ValueError:
+        pass
+
+    st.subheader("Status proses unduh")
+    if download_runner.is_download_running():
+        @st.fragment(run_every=3)
+        def _live_download_status() -> None:
+            _render_download_status()
+            if not download_runner.is_download_running():
+                st.rerun()
+
+        _live_download_status()
+    else:
+        _render_download_status()
+        if st.button("Refresh jumlah bar & status", key="dl_refresh_btn"):
+            st.rerun()
 
 
 def show_market_data(instrument: str, timeframe: str) -> None:
@@ -523,64 +700,452 @@ def show_backtests(instrument: str, timeframe: str) -> None:
                     )
         return (0.0, 0.0, 0.0)
 
+    st.subheader("Perbandingan strategi")
+    report_strategy_mode = str(
+        assumption.get("strategy_mode")
+        or (full_report.get("strategy_mode") if full_report else None)
+        or "trend"
+    ).strip().lower()
+    if report_strategy_mode == "ranging":
+        adx_cap = assumption.get("ranging_adx_max") or (full_report.get("ranging_adx_max") if full_report else 25.0)
+        st.caption(
+            f"Mode strategi: **Sideway / Ranging (Hybrid · ADX ≤ {float(adx_cap):.1f})** · "
+            "Sinyal ML hanya aktif saat pasar sideway dan dibandingkan terhadap Rule baseline mean-reversion."
+        )
     model_metrics = selected.get("model_metrics") or {}
     rule_metrics = selected.get("rule_metrics") or {}
-    strategy_cards = [
+    baseline_label = "Rule baseline (Mean-Rev)" if report_strategy_mode == "ranging" else "Rule baseline"
+    strategy_rows = [
         ("Model", model_metrics, "model_backtest"),
-        ("Rule baseline", rule_metrics, "rule_baseline_backtest"),
+        (baseline_label, rule_metrics, "rule_baseline_backtest"),
     ]
-    columns = st.columns(len(strategy_cards))
-    for column, (name, metrics, section_key) in zip(columns, strategy_cards):
+    strategy_trades_map = {
+        name: ((full_report.get(section_key) or {}).get("trades") or [])
+        if full_report
+        else []
+        for name, _, section_key in strategy_rows
+    }
+    available_strategies = [name for name, trades_list in strategy_trades_map.items() if trades_list]
+    strategy_state_key = f"selected_backtest_strategy_{selected_id}"
+    selected_strategy = st.session_state.get(strategy_state_key)
+    if selected_strategy not in available_strategies:
+        selected_strategy = available_strategies[0] if available_strategies else None
+        st.session_state[strategy_state_key] = selected_strategy
+
+    strat_widths = [1.3, 1.0, 0.9, 0.9, 0.9, 1.6, 0.9, 0.9, 0.9, 1.0]
+    strat_headers = [
+        "Strategi", "Net P/L", "Profit factor", "Win rate", "Max DD",
+        "Avg Hold (W / L / All)", "Transaksi", "Expectancy", "Biaya", "Aksi",
+    ]
+    strat_header_cols = st.columns(strat_widths)
+    for col, title in zip(strat_header_cols, strat_headers):
+        col.markdown(f"**{title}**")
+
+    for name, metrics, section_key in strategy_rows:
         avg_all, avg_win, avg_loss = _holding_bar_stats(metrics, section_key)
-        column.subheader(name)
-        column.metric("Net P/L", f"{metric_value(metrics, 'net_pnl'):,.2f}")
-        column.metric("Profit factor", f"{metric_value(metrics, 'profit_factor'):.3f}")
-        column.metric("Win rate", f"{metric_value(metrics, 'win_rate'):.1f}%")
-        column.metric("Max drawdown", f"{metric_value(metrics, 'max_drawdown_pct'):.2f}%")
-        column.metric(
-            "Rata-rata holding bar (Profit / Loss)",
-            f"{avg_win:.1f} / {avg_loss:.1f} bar",
-            delta=f"Semua: {avg_all:.1f} bar",
-            delta_color="off",
-        )
-        column.caption(
-            f"Transaksi: {metrics.get('trade_count', 0)} · "
-            f"Expectancy: {metric_value(metrics, 'expectancy'):.2f} · "
-            f"Biaya: {metric_value(metrics, 'total_cost'):.2f}"
-        )
+        has_trades = bool(strategy_trades_map.get(name))
+        is_strat_selected = (name == selected_strategy) and has_trades
+        row_cols = st.columns(strat_widths, vertical_alignment="center")
+        row_cols[0].markdown(f"**{name}**")
+        row_cols[1].write(f"{metric_value(metrics, 'net_pnl'):,.2f}")
+        row_cols[2].write(f"{metric_value(metrics, 'profit_factor'):.3f}")
+        row_cols[3].write(f"{metric_value(metrics, 'win_rate'):.1f}%")
+        row_cols[4].write(f"{metric_value(metrics, 'max_drawdown_pct'):.2f}%")
+        row_cols[5].write(f"{avg_win:.1f} / {avg_loss:.1f} / {avg_all:.1f} bar")
+        row_cols[6].write(f"{int(metrics.get('trade_count', 0)):,}")
+        row_cols[7].write(f"{metric_value(metrics, 'expectancy'):.2f}")
+        row_cols[8].write(f"{metric_value(metrics, 'total_cost'):,.2f}")
+        if row_cols[9].button(
+            "Dipilih" if is_strat_selected else "Detail",
+            key=f"bt_strat_detail_{selected_id}_{section_key}",
+            type="primary" if is_strat_selected else "secondary",
+            disabled=not has_trades,
+            use_container_width=True,
+        ):
+            st.session_state[strategy_state_key] = name
+            st.rerun()
 
     if report_load_error is not None:
         st.warning(f"File detail transaksi tidak tersedia ({report_load_error}). Ringkasan metrik di atas tetap ditampilkan dari database.")
         return
 
-    if full_report:
-        strategies = [
-            ("Model", full_report.get("model_backtest", {})),
-            ("Rule baseline", full_report.get("rule_baseline_backtest", {})),
-        ]
-        selected_strategy = st.selectbox(
-            "Rincian strategi",
-            [name for name, result in strategies if result.get("trades")],
-        ) if any(result.get("trades") for _, result in strategies) else None
-        if selected_strategy:
-            result = dict(strategies)[selected_strategy]
-            trades = pd.DataFrame(result.get("trades", []))
-            if not trades.empty:
-                trades["entry_time"] = pd.to_datetime(trades["entry_time"], utc=True)
-                trades = trades.sort_values("entry_time")
-                initial_equity = metric_value(assumption, "initial_equity", 10000)
-                trades["equity"] = initial_equity + trades["net_pnl"].cumsum()
-                st.subheader("Kurva ekuitas simulasi")
-                st.line_chart(trades.set_index("entry_time")["equity"])
-                st.subheader("Transaksi")
-                display = trades.copy()
-                display["entry_time"] = display["entry_time"].map(format_utc)
-                if "exit_time" in display:
-                    display["exit_time"] = display["exit_time"].map(format_utc)
-                st.dataframe(display, width="stretch", hide_index=True)
+    if full_report and selected_strategy:
+        trades_list = strategy_trades_map.get(selected_strategy) or []
+        trades = pd.DataFrame(trades_list)
+        if not trades.empty:
+            trades["entry_time"] = pd.to_datetime(trades["entry_time"], utc=True)
+            trades = trades.sort_values("entry_time")
+            initial_equity = metric_value(assumption, "initial_equity", 10000)
+            trades["equity"] = initial_equity + trades["net_pnl"].cumsum()
+            st.divider()
+            st.subheader(f"Kurva ekuitas simulasi · {selected_strategy}")
+            st.line_chart(trades.set_index("entry_time")["equity"])
+
+            dd_summary = summarize_drawdowns(trades, initial_equity=initial_equity)
+            st.markdown("**Resume Drawdown**")
+            dd_cols = st.columns(5)
+            dd_cols[0].metric("Max DD", f"{dd_summary['max_drawdown_pct']:.2f}%")
+            dd_cols[1].metric("Episode drawdown", f"{dd_summary['episode_count']:,} kali")
+            dd_cols[2].metric(
+                "DD ≥ 1% / ≥ 2%",
+                f"{dd_summary['dd_ge_1_pct_count']:,} / {dd_summary['dd_ge_2_pct_count']:,} kali",
+            )
+            dd_cols[3].metric("Max rugi beruntun", f"{dd_summary['max_consecutive_losses']:,} trx")
+            max_dd_dur = dd_summary["max_dd_duration_trades"]
+            dur_suffix = "" if dd_summary["max_dd_recovered"] else " (belum pulih)"
+            dd_cols[4].metric("Durasi Max DD", f"{max_dd_dur:,} trx{dur_suffix}")
+
+            max_ep = dd_summary.get("max_dd_episode")
+            if max_ep:
+                recovery_label = (
+                    format_utc(max_ep["recovery_time"], include_suffix=False)
+                    if max_ep.get("recovered")
+                    else "Belum pulih"
+                )
+                st.caption(
+                    f"Drawdown ≥ 50% dari Max DD terjadi **{dd_summary['near_max_dd_count']:,} kali** "
+                    f"(DD ≥ 5%: {dd_summary['dd_ge_5_pct_count']:,} kali · "
+                    f"Max profit beruntun: {dd_summary['max_consecutive_wins']:,} trx). "
+                    f"Max DD terdalam: mulai {format_utc(max_ep['start_time'], include_suffix=False)} UTC → "
+                    f"lembah {format_utc(max_ep['trough_time'], include_suffix=False)} UTC → "
+                    f"pulih {recovery_label}."
+                )
+                top_episodes = sorted(
+                    dd_summary["episodes"],
+                    key=lambda ep: ep["max_dd_pct"],
+                    reverse=True,
+                )[:10]
+                with st.expander(f"Daftar episode drawdown terbesar ({len(top_episodes)} dari {dd_summary['episode_count']})", expanded=False):
+                    ep_rows = [
+                        {
+                            "Mulai (UTC)": format_utc(ep["start_time"], include_suffix=False),
+                            "Lembah (UTC)": format_utc(ep["trough_time"], include_suffix=False),
+                            "Pulih (UTC)": (
+                                format_utc(ep["recovery_time"], include_suffix=False)
+                                if ep["recovered"]
+                                else "Belum pulih"
+                            ),
+                            "Max DD (%)": round(float(ep["max_dd_pct"]), 2),
+                            "Durasi (trx)": int(ep["duration_trades"]),
+                            "Status": "Pulih" if ep["recovered"] else "Aktif",
+                        }
+                        for ep in top_episodes
+                    ]
+                    st.dataframe(pd.DataFrame(ep_rows), width="stretch", hide_index=True)
+
+            st.subheader(f"Transaksi · {selected_strategy}")
+            report_instrument = str(selected.get("instrument") or instrument)
+            point_size = metric_value(assumption, "point_size", 0.0) or None
+            resume = summarize_trades_by_direction(
+                trades,
+                instrument=report_instrument,
+                point_size=point_size,
+            )
+            buy_stats = resume["BUY"]
+            sell_stats = resume["SELL"]
+
+            st.markdown("**Resume Jumlah Transaksi**")
+            cnt_col_buy, cnt_col_sell = st.columns(2)
+            with cnt_col_buy.container(border=True):
+                st.markdown("**BUY**")
+                b_c1, b_c2, b_c3 = st.columns(3)
+                b_c1.metric("TP", f"{buy_stats['tp_count']:,}")
+                b_c2.metric("SL", f"{buy_stats['sl_count']:,}")
+                b_c3.metric("Total", f"{buy_stats['total_count']:,}")
+                if buy_stats["time_count"] > 0:
+                    st.caption(f"Exit TIME: {buy_stats['time_count']:,}")
+            with cnt_col_sell.container(border=True):
+                st.markdown("**SELL**")
+                s_c1, s_c2, s_c3 = st.columns(3)
+                s_c1.metric("TP", f"{sell_stats['tp_count']:,}")
+                s_c2.metric("SL", f"{sell_stats['sl_count']:,}")
+                s_c3.metric("Total", f"{sell_stats['total_count']:,}")
+                if sell_stats["time_count"] > 0:
+                    st.caption(f"Exit TIME: {sell_stats['time_count']:,}")
+
+            st.markdown("**Resume PIPS**")
+            pip_col_buy, pip_col_sell = st.columns(2)
+            with pip_col_buy.container(border=True):
+                st.markdown("**BUY**")
+                bp1, bp2 = st.columns(2)
+                bp1.metric("TP (PIPS)", f"{buy_stats['tp_pips']:+,.1f}")
+                bp2.metric("SL (PIPS)", f"{buy_stats['sl_pips']:+,.1f}")
+            with pip_col_sell.container(border=True):
+                st.markdown("**SELL**")
+                sp1, sp2 = st.columns(2)
+                sp1.metric("TP (PIPS)", f"{sell_stats['tp_pips']:+,.1f}")
+                sp2.metric("SL (PIPS)", f"{sell_stats['sl_pips']:+,.1f}")
+            st.caption(
+                f"Konversi PIPS ({report_instrument}): 1 pip = {resume['pip_size']:g} pergerakan harga."
+            )
+
+            display = trades.copy()
+            display["entry_time"] = display["entry_time"].map(lambda v: format_utc(v, include_suffix=False))
+            rename_cols = {"entry_time": "entry_time (UTC)"}
+            if "exit_time" in display:
+                display["exit_time"] = display["exit_time"].map(lambda v: format_utc(v, include_suffix=False))
+                rename_cols["exit_time"] = "exit_time (UTC)"
+            display = display.rename(columns=rename_cols)
+
+            report_tf = str(selected.get("timeframe") or timeframe)
+            report_model = str(selected.get("model_version") or "model")
+            safe_strategy = selected_strategy.lower().replace(" ", "_")
+            excel_bytes = build_trades_excel(
+                display,
+                resume,
+                instrument=report_instrument,
+                timeframe=report_tf,
+                model_version=report_model,
+                strategy_name=selected_strategy,
+            )
+            excel_filename = f"transaksi_{report_instrument}_{report_tf}_{safe_strategy}.xlsx"
+            st.download_button(
+                label="📥 Export Excel (.xlsx)",
+                data=excel_bytes,
+                file_name=excel_filename,
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key=f"export_excel_{selected_id}_{safe_strategy}",
+            )
+            st.markdown(
+                "<style>"
+                "[data-testid='stElementToolbar'] button[aria-label*='CSV'],"
+                "[data-testid='stElementToolbar'] button[title*='CSV'] { display: none !important; }"
+                "</style>",
+                unsafe_allow_html=True,
+            )
+            st.dataframe(display, width="stretch", hide_index=True)
 
 
-def show_risk_demo(instrument: str) -> None:
+def _render_auto_trade_panel(instrument: str, timeframe: str, kill_active: bool | None) -> None:
+    st.subheader("Auto-Open Position MT5 (Demo)")
+    st.caption(
+        "Default OFF. Jika switch ON, aplikasi memantau signal model secara berkala dan "
+        "mengirim order ke akun MT5 Demo menggunakan `mt5.order_send` setelah lolos validasi "
+        "Demo-only, Kill Switch, Idempotency, Risk Gate, Lot, SL/TP, dan Spread."
+    )
+
+    switch = AutoTradeSwitch()
+    switch_state = switch.read()
+    is_enabled = bool(switch_state.get("enabled", False))
+    saved_cfg = AutoTradeConfig.from_dict(switch_state.get("config"))
+    runner_alive = auto_trade_runner.is_runner_active()
+
+    # Kill switch quick controls
+    ks_cols = st.columns([2, 1, 1])
+    if kill_active:
+        ks_cols[0].error("KILL SWITCH AKTIF — Semua auto-trade diblokir.")
+        if ks_cols[2].button("Lepas Kill Switch", key="at_release_ks", use_container_width=True):
+            PersistentKillSwitch().release("dashboard_operator")
+            st.rerun()
+    else:
+        ks_cols[0].success("Kill switch tidak aktif (aman untuk Demo).")
+        if ks_cols[1].button(
+            "Aktifkan Kill Switch (Darurat)",
+            key="at_activate_ks",
+            type="secondary",
+            use_container_width=True,
+        ):
+            PersistentKillSwitch().activate("Diaktifkan dari dashboard")
+            auto_trade_runner.stop_auto_trade_runner(updated_by="kill_switch")
+            st.rerun()
+
+    artifacts = telegram_notifier.list_model_artifacts(instrument, timeframe)
+    if not artifacts:
+        artifacts = telegram_notifier.list_model_artifacts(instrument)
+    artifact_paths = [str(p) for p in artifacts]
+    default_model_idx = 0
+    if saved_cfg.model_path in artifact_paths:
+        default_model_idx = artifact_paths.index(saved_cfg.model_path)
+
+    default_broker_symbol = saved_cfg.broker_symbol if saved_cfg.instrument == instrument else instrument
+
+    c1, c2, c3 = st.columns(3)
+    broker_symbol = c1.text_input(
+        "Simbol broker MT5",
+        value=default_broker_symbol,
+        disabled=is_enabled,
+        key="at_broker_symbol",
+    )
+    selected_model = c2.selectbox(
+        "Model signal (.joblib)",
+        options=artifact_paths or [""],
+        index=default_model_idx if artifact_paths else 0,
+        format_func=lambda p: p.split("\\")[-1].split("/")[-1] if p else "Belum ada model",
+        disabled=is_enabled or not artifact_paths,
+        key="at_model_path",
+    )
+    lot_mode = c3.selectbox(
+        "Mode ukuran lot",
+        options=["fixed", "risk_pct"],
+        index=0 if saved_cfg.lot_mode == "fixed" else 1,
+        format_func=lambda m: "Fixed Lot" if m == "fixed" else "Risk % dari Equity",
+        disabled=is_enabled,
+        key="at_lot_mode",
+    )
+
+    c4, c5, c6, c7 = st.columns(4)
+    if lot_mode == "fixed":
+        fixed_lot = c4.number_input(
+            "Fixed lot",
+            min_value=0.01,
+            max_value=10.0,
+            value=float(saved_cfg.fixed_lot),
+            step=0.01,
+            format="%.2f",
+            disabled=is_enabled,
+            key="at_fixed_lot",
+        )
+        risk_fraction = float(saved_cfg.risk_fraction)
+    else:
+        risk_pct = c4.number_input(
+            "Risk per trade (%)",
+            min_value=0.1,
+            max_value=2.0,
+            value=round(float(saved_cfg.risk_fraction) * 100.0, 2),
+            step=0.1,
+            format="%.2f",
+            disabled=is_enabled,
+            key="at_risk_pct",
+        )
+        risk_fraction = risk_pct / 100.0
+        fixed_lot = float(saved_cfg.fixed_lot)
+
+    max_positions = int(
+        c5.number_input(
+            "Maks. posisi terbuka",
+            min_value=1,
+            max_value=10,
+            value=int(saved_cfg.max_positions),
+            step=1,
+            disabled=is_enabled,
+            key="at_max_positions",
+        )
+    )
+    max_spread_points = float(
+        c6.number_input(
+            "Maks. spread (points)",
+            min_value=1.0,
+            max_value=500.0,
+            value=float(saved_cfg.max_spread_points),
+            step=5.0,
+            disabled=is_enabled,
+            key="at_max_spread",
+        )
+    )
+    poll_interval = int(
+        c7.number_input(
+            "Interval cek (detik)",
+            min_value=5,
+            max_value=300,
+            value=int(saved_cfg.poll_interval_seconds),
+            step=5,
+            disabled=is_enabled,
+            key="at_poll_interval",
+        )
+    )
+
+    opt1, opt2 = st.columns(2)
+    opt1.checkbox(
+        "Wajib akun Demo MT5 (demo_only — terkunci aktif)",
+        value=True,
+        disabled=True,
+        key="at_demo_only",
+    )
+    dry_run = opt2.checkbox(
+        "Mode Dry-Run (validasi penuh tanpa kirim order ke MT5)",
+        value=bool(saved_cfg.dry_run),
+        disabled=is_enabled,
+        key="at_dry_run",
+    )
+
+    current_cfg = AutoTradeConfig(
+        instrument=instrument,
+        broker_symbol=broker_symbol.strip() or instrument,
+        timeframe=timeframe,
+        model_path=selected_model,
+        lot_mode=lot_mode,
+        fixed_lot=float(fixed_lot),
+        risk_fraction=float(risk_fraction),
+        max_positions=max_positions,
+        max_spread_points=max_spread_points,
+        poll_interval_seconds=poll_interval,
+        demo_only=True,
+        dry_run=dry_run,
+    )
+
+    # Master ON/OFF Toggle Switch (Default OFF)
+    sw_col, btn_col = st.columns([2, 1])
+    toggled_on = sw_col.toggle(
+        "Auto-Open Position MT5 (Demo) — ON / OFF",
+        value=is_enabled,
+        disabled=bool(kill_active),
+        key="at_master_switch",
+        help="Default OFF. Nyalakan untuk memulai pemantauan signal dan eksekusi otomatis ke MT5 Demo.",
+    )
+
+    if toggled_on != is_enabled:
+        if toggled_on:
+            try:
+                auto_trade_runner.start_auto_trade_runner(current_cfg)
+                st.success("Auto-Trade MT5 (Demo) diaktifkan.")
+                st.rerun()
+            except Exception as error:
+                st.error(f"Gagal mengaktifkan Auto-Trade: {error}")
+        else:
+            auto_trade_runner.stop_auto_trade_runner(updated_by="dashboard_toggle")
+            st.info("Auto-Trade MT5 (Demo) dimatikan (OFF).")
+            st.rerun()
+
+    if btn_col.button(
+        "Evaluasi & Eksekusi Sekali",
+        disabled=not is_enabled or bool(kill_active),
+        use_container_width=True,
+        key="at_manual_once",
+    ):
+        try:
+            outcome = auto_trade_runner.run_single_cycle(current_cfg)
+            res = outcome["result"]
+            if res.get("executed"):
+                st.success(res.get("reason", "Order berhasil dieksekusi."))
+            else:
+                st.warning(res.get("reason", f"Tidak dieksekusi ({res.get('status')})."))
+        except Exception as error:
+            st.error(f"Gagal menjalankan siklus auto-trade: {error}")
+
+    if is_enabled:
+        mode_label = "DRY-RUN (Simulasi)" if current_cfg.dry_run else "DEMO MT5 (order_send aktif)"
+        st.warning(
+            f"Auto-Trade sedang **ON** · Mode: **{mode_label}** · "
+            f"Worker: **{'RUNNING' if runner_alive else 'STANDBY'}** · "
+            f"Diperbarui: {format_utc(switch_state.get('updated_at'))}"
+        )
+    else:
+        st.info("Auto-Trade sedang **OFF** (default). Tidak ada order yang dikirim ke MT5.")
+
+    runner_status = auto_trade_runner.read_runner_status()
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Status Worker", runner_status.get("state", "IDLE"))
+    m2.metric("Jumlah Siklus", int(runner_status.get("cycles", 0)))
+    last_sig = runner_status.get("last_signal") or {}
+    m3.metric("Signal Terakhir", last_sig.get("direction", "—"))
+    last_res = runner_status.get("last_result") or {}
+    m4.metric("Hasil Terakhir", last_res.get("status", "—"))
+
+    if runner_status.get("last_error"):
+        st.error(f"Error terakhir worker: {runner_status['last_error']}")
+
+    recent_events = runner_status.get("recent_events") or []
+    if recent_events:
+        with st.expander("Riwayat evaluasi & eksekusi auto-trade terbaru", expanded=is_enabled):
+            st.dataframe(pd.DataFrame(recent_events), width="stretch", hide_index=True)
+
+    idem_entries = IdempotencyStore().list_recent(limit=20)
+    if idem_entries:
+        with st.expander("Riwayat order idempotency (mencegah order ganda)", expanded=False):
+            st.dataframe(pd.DataFrame(idem_entries), width="stretch", hide_index=True)
+
+
+def show_risk_demo(instrument: str, timeframe: str = "M15") -> None:
     st.header("Risk dan MT5 demo")
     try:
         snapshots = repository.get_latest_snapshots(limit=20)
@@ -599,16 +1164,13 @@ def show_risk_demo(instrument: str) -> None:
         st.error(f"Status kill switch tidak dapat dibaca ({type(error).__name__}).")
         kill_active = None
 
-    if kill_active:
-        st.error("KILL SWITCH AKTIF — periksa runbook sebelum tindakan operasional.")
-    elif kill_active is False:
-        st.success("Kill switch tidak aktif.")
-    else:
-        st.warning("Status kill switch tidak diketahui.")
+    _render_auto_trade_panel(instrument, timeframe, kill_active)
+    st.divider()
+
     st.info(
         f"Mode: {settings.execution_mode} · "
-        f"Live execution: {'ON' if settings.live_execution_enabled else 'OFF'}. "
-        "Dashboard ini tidak memiliki kontrol transaksi."
+        f"Live execution (.env): {'ON' if settings.live_execution_enabled else 'OFF'} · "
+        f"Auto-Trade Demo: {'ON' if AutoTradeSwitch().is_enabled() else 'OFF'}."
     )
 
     if snapshots:
@@ -733,7 +1295,7 @@ def show_training_guide(
     running = training_runner.is_job_running()
 
     tab_auto, tab_manual = st.tabs([
-        "Auto-Optimize (Walk-Forward & Champion–Challenger)",
+        "Auto-Optimize",
         "Training Manual",
     ])
 
@@ -743,7 +1305,7 @@ def show_training_guide(
             "dan threshold (`0.45–0.60`) menggunakan **3-fold expanding walk-forward** pada 80% data awal, "
             "lalu membandingkan pemenangnya (**Challenger**) melawan **Champion** terbaik di database pada 20% Test Set."
         )
-        with st.form("auto_optimize_form"):
+        with st.container(border=True):
             a1, a2, a3, a4 = st.columns(4)
             auto_inst = a1.selectbox(
                 "Instrumen",
@@ -768,25 +1330,84 @@ def show_training_guide(
                 help="Disarankan 24–32 candle saat menguji rasio RR tinggi seperti 3:1 atau 4:1.",
             )
             auto_multitf = a4.checkbox("Fitur multi-TF (D1/H4/H1)", value=True, key="auto_multitf")
+            ar1, ar2 = st.columns([2.0, 1.0])
+            auto_strategy_label = ar1.selectbox(
+                "Mode strategi",
+                ["Trend / Breakout", "Sideway / Ranging (Hybrid)"],
+                index=0,
+                key="auto_strategy_mode",
+                help="Sideway / Ranging (Hybrid): aktifkan regime filter ADX + fitur mean-reversion (BB %B, Z-Score, Stochastic, Range Pos).",
+            )
+            auto_adx_max = 25.0
+            if auto_strategy_label.startswith("Sideway"):
+                auto_adx_max = ar2.number_input(
+                    "Max ADX (ranging)",
+                    min_value=5.0,
+                    max_value=60.0,
+                    value=25.0,
+                    step=1.0,
+                    key="auto_adx_max",
+                    help="Batas maksimal ADX untuk regime Sideway / Ranging (default ADX ≤ 25).",
+                )
             auto_rr = st.multiselect(
                 "Rasio Risk-Reward (TP:SL ATR) yang diuji",
                 list(training_runner.VALID_RR_RATIOS),
                 default=["1.5:1", "2:1", "3:1", "4:1"],
                 key="auto_rr",
+                help="Untuk mode Sideway / Ranging, disarankan menyertakan rasio 1:1, 1.2:1, dan 1.5:1.",
             )
+            as1, as2, as3 = st.columns([1.4, 1.0, 1.0])
+            auto_session_mode = as1.selectbox(
+                "Filter sesi jam (UTC)",
+                ["Otomatis (Trend: 07-19 · Ranging: 19-07 UTC)", "Aktif (kustom)", "Nonaktif (24 jam)"],
+                index=0,
+                key="auto_session_mode",
+                help="Untuk M15 & M30: mode Trend otomatis 07:00–19:00 UTC (London–NY), mode Ranging otomatis 19:00–07:00 UTC (Asia/off-peak).",
+            )
+            auto_sess_start: int | None = None
+            auto_sess_end: int | None = None
+            if auto_session_mode.startswith("Aktif"):
+                auto_sess_start = int(
+                    as2.number_input(
+                        "Jam mulai (UTC)",
+                        min_value=0,
+                        max_value=23,
+                        value=7,
+                        step=1,
+                        key="auto_sess_start",
+                    )
+                )
+                auto_sess_end = int(
+                    as3.number_input(
+                        "Jam selesai (UTC)",
+                        min_value=0,
+                        max_value=23,
+                        value=19,
+                        step=1,
+                        key="auto_sess_end",
+                    )
+                )
             auto_refresh_feat = st.checkbox(
                 "Hitung ulang fitur sebelum optimasi (disarankan jika ganti timeframe)",
                 value=True,
                 key="auto_refresh_feat",
             )
-            auto_submit = st.form_submit_button(
+            auto_submit = st.button(
                 "Mulai Auto-Optimize" if not running else "Proses sedang berjalan…",
                 type="primary",
                 disabled=running,
+                key="auto_optimize_submit",
             )
 
         if auto_submit:
             try:
+                if auto_session_mode.startswith("Nonaktif"):
+                    eff_use_sess, eff_start, eff_end = False, None, None
+                elif auto_session_mode.startswith("Aktif"):
+                    eff_use_sess, eff_start, eff_end = True, int(auto_sess_start), int(auto_sess_end)
+                else:
+                    eff_use_sess, eff_start, eff_end = None, None, None
+                auto_strategy_mode = "ranging" if auto_strategy_label.startswith("Sideway") else "trend"
                 training_runner.start_auto_optimize_job(
                     instrument=auto_inst,
                     timeframe=auto_tf,
@@ -794,6 +1415,11 @@ def show_training_guide(
                     rr_ratios=auto_rr,
                     use_multitf=auto_multitf,
                     refresh_features=auto_refresh_feat,
+                    strategy_mode=auto_strategy_mode,
+                    ranging_adx_max=float(auto_adx_max),
+                    session_start_hour=eff_start,
+                    session_end_hour=eff_end,
+                    use_session_filter=eff_use_sess,
                 )
                 st.rerun()
             except (ValueError, RuntimeError) as error:
@@ -817,72 +1443,152 @@ def show_training_guide(
                 st.dataframe(pd.DataFrame(cands), width="stretch", hide_index=True)
 
     with tab_manual:
-        with st.form("training_runner_form"):
+        with st.container(border=True):
             st.subheader("Jalankan training")
             c1, c2, c3, c4 = st.columns(4)
             selected_instrument = c1.selectbox(
                 "Instrumen",
                 instrument_codes,
                 index=(instrument_codes.index(default_instrument) if default_instrument in instrument_codes else 0),
+                key="manual_inst",
             )
             tf_options = list(training_runner.VALID_TIMEFRAMES)
             selected_timeframe = c2.selectbox(
                 "Timeframe",
                 tf_options,
                 index=(tf_options.index(default_timeframe) if default_timeframe in tf_options else tf_options.index("M15")),
+                key="manual_tf",
             )
             model_type = c3.selectbox(
                 "Algoritma model",
                 list(training_runner.VALID_MODEL_TYPES),
                 index=0,
+                key="manual_model_type",
             )
-            model_version = c4.text_input("Versi model", value="phase3-lgbm-v1")
+            model_version = c4.text_input(
+                "Versi model (opsional)",
+                value="",
+                placeholder="Otomatis: xauusd-1-m15-lgbm-1-2612111554",
+                key="manual_model_version",
+                help="Kosongkan untuk penamaan otomatis: instrumen-trend(1/0)-tf-algo-periode(1/2/3)-YYMMDDHHMM.",
+            )
 
             m1, m2, m3, m4 = st.columns(4)
-            feature_set_version = m1.text_input("Versi fitur", value="v1-basic-multitf")
-            time_horizon = m2.number_input("Time horizon (candle)", min_value=1, max_value=500, value=24, step=1)
+            feature_set_version = m1.text_input("Versi fitur", value="v1-basic-multitf", key="manual_feature_set_version")
+            time_horizon = m2.number_input(
+                "Time horizon (candle)", min_value=1, max_value=500, value=24, step=1, key="manual_time_horizon"
+            )
             target_atr_multiple = m3.number_input(
-                "Target TP (× ATR)", min_value=0.5, max_value=10.0, value=2.0, step=0.5
+                "Target TP (× ATR)", min_value=0.5, max_value=10.0, value=2.0, step=0.5, key="manual_target_atr"
             )
             stop_atr_multiple = m4.number_input(
-                "Stop SL (× ATR)", min_value=0.5, max_value=5.0, value=1.0, step=0.5
+                "Stop SL (× ATR)", min_value=0.5, max_value=5.0, value=1.0, step=0.5, key="manual_stop_atr"
             )
 
-            r1, r2 = st.columns(2)
+            r1, r2, r3, r4 = st.columns([1.2, 1.2, 0.9, 1.0])
             confidence_threshold = r1.number_input(
                 "Confidence threshold (0 = auto)",
                 min_value=0.0,
                 max_value=0.95,
                 value=0.0,
                 step=0.05,
+                key="manual_confidence_threshold",
                 help="0.00 = otomatis memilih threshold terbaik di validation set; atau isi manual mis. 0.55.",
             )
-            use_multitf = r2.checkbox("Fitur multi-TF (D1/H4/H1)", value=True)
+            manual_strategy_label = r2.selectbox(
+                "Mode strategi",
+                ["Trend / Breakout", "Sideway / Ranging (Hybrid)"],
+                index=0,
+                key="manual_strategy_mode",
+            )
+            use_multitf = r3.checkbox("Fitur multi-TF", value=True, key="manual_use_multitf")
+            manual_adx_max = 25.0
+            if manual_strategy_label.startswith("Sideway"):
+                manual_adx_max = r4.number_input(
+                    "Max ADX (ranging)",
+                    min_value=5.0,
+                    max_value=60.0,
+                    value=25.0,
+                    step=1.0,
+                    key="manual_adx_max",
+                )
+
+            ms1, ms2, ms3 = st.columns([1.4, 1.0, 1.0])
+            manual_session_mode = ms1.selectbox(
+                "Filter sesi jam (UTC)",
+                ["Otomatis (Trend: 07-19 · Ranging: 19-07 UTC)", "Aktif (kustom)", "Nonaktif (24 jam)"],
+                index=0,
+                key="manual_session_mode",
+                help="Untuk M15 & M30: mode Trend otomatis 07:00–19:00 UTC (London–NY), mode Ranging otomatis 19:00–07:00 UTC (Asia/off-peak).",
+            )
+            manual_sess_start: int | None = None
+            manual_sess_end: int | None = None
+            if manual_session_mode.startswith("Aktif"):
+                manual_sess_start = int(
+                    ms2.number_input(
+                        "Jam mulai (UTC)",
+                        min_value=0,
+                        max_value=23,
+                        value=7,
+                        step=1,
+                        key="manual_sess_start",
+                    )
+                )
+                manual_sess_end = int(
+                    ms3.number_input(
+                        "Jam selesai (UTC)",
+                        min_value=0,
+                        max_value=23,
+                        value=19,
+                        step=1,
+                        key="manual_sess_end",
+                    )
+                )
 
             s1, s2, s3 = st.columns(3)
-            run_features = s1.checkbox("1. Hitung & simpan fitur", value=True)
-            run_training = s2.checkbox("2. Latih & simpan model", value=True)
-            run_backtest = s3.checkbox("3. Jalankan backtest", value=True)
+            run_features = s1.checkbox("1. Hitung & simpan fitur", value=True, key="manual_run_features")
+            run_training = s2.checkbox("2. Latih & simpan model", value=True, key="manual_run_training")
+            run_backtest = s3.checkbox("3. Jalankan backtest", value=True, key="manual_run_backtest")
 
-            submitted = st.form_submit_button(
+            submitted = st.button(
                 "Mulai Training" if not running else "Training sedang berjalan…",
                 type="primary",
                 disabled=running,
+                key="manual_training_submit",
             )
 
         if submitted:
             try:
+                if manual_session_mode.startswith("Nonaktif"):
+                    m_use_sess, m_start, m_end, m_sess_mode = False, None, None, "24h"
+                elif manual_session_mode.startswith("Aktif"):
+                    m_use_sess, m_start, m_end, m_sess_mode = True, int(manual_sess_start), int(manual_sess_end), "custom"
+                else:
+                    m_use_sess, m_start, m_end, m_sess_mode = None, None, None, "auto"
+                manual_strategy_mode = "ranging" if manual_strategy_label.startswith("Sideway") else "trend"
+                eff_model_version = model_version.strip() or training_runner.build_model_version(
+                    instrument=selected_instrument,
+                    strategy_mode=manual_strategy_mode,
+                    timeframe=selected_timeframe,
+                    model_type=model_type,
+                    session_mode=m_sess_mode,
+                )
                 config = training_runner.TrainingConfig(
                     instrument=selected_instrument,
                     timeframe=selected_timeframe,
                     feature_set_version=feature_set_version,
-                    model_version=model_version,
+                    model_version=eff_model_version,
                     model_type=model_type,
+                    strategy_mode=manual_strategy_mode,
+                    ranging_adx_max=float(manual_adx_max),
                     use_multitf=use_multitf,
                     confidence_threshold=float(confidence_threshold),
                     target_atr_multiple=float(target_atr_multiple),
                     stop_atr_multiple=float(stop_atr_multiple),
                     time_horizon=int(time_horizon),
+                    session_start_hour=m_start,
+                    session_end_hour=m_end,
+                    use_session_filter=m_use_sess,
                     run_features=run_features,
                     run_training=run_training,
                     run_backtest=run_backtest,
@@ -1020,8 +1726,8 @@ def main() -> None:
     page = sidebar.radio(
         "Halaman",
         [
-            "Ringkasan", "Data pasar", "Model", "Backtest",
-            "Risk & demo", "Audit", "Panduan training",
+            "Ringkasan", "Instrumen & Unduh", "Data pasar", "Model", "Backtest",
+            "Risk & demo", "Audit", "Training",
         ],
     )
     instrument_codes = [item["code"] for item in instruments]
@@ -1043,6 +1749,8 @@ def main() -> None:
 
     if page == "Ringkasan":
         show_summary(instrument, timeframe)
+    elif page == "Instrumen & Unduh":
+        show_instruments_and_download(instrument)
     elif page == "Data pasar":
         show_market_data(instrument, timeframe)
     elif page == "Model":
@@ -1050,14 +1758,16 @@ def main() -> None:
     elif page == "Backtest":
         show_backtests(instrument, timeframe)
     elif page == "Risk & demo":
-        show_risk_demo(instrument)
-    elif page == "Panduan training":
+        show_risk_demo(instrument, timeframe)
+    elif page == "Training":
         show_training_guide(instrument_codes, instrument, timeframe)
     else:
         show_audit()
 
     st.divider()
-    st.caption("Riset/simulasi saja. Tidak ada fungsi submit, modify, close, atau cancel order.")
+    st.caption(
+        "Auto-Trade MT5 (Demo) default OFF dan hanya aktif jika switch ON pada halaman Risk & demo."
+    )
 
 
 if __name__ == "__main__":

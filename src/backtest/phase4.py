@@ -5,9 +5,21 @@ from pathlib import Path
 import joblib
 import pandas as pd
 
-from src.backtest.engine import run_backtest
+from src.backtest.engine import (
+    DEFAULT_INTRADAY_SESSION_HOURS,
+    DEFAULT_RANGING_SESSION_HOURS,
+    default_session_hours,
+    run_backtest,
+)
 from src.db import load_feature_frames, persist_backtest_report
 from src.labeling.triple_barrier import chronological_split
+from src.models.ranging import (
+    DEFAULT_RANGING_ADX_MAX,
+    apply_ranging_regime_filter,
+    ensure_ranging_features,
+    normalize_strategy_mode,
+    ranging_rule_baseline,
+)
 from src.models.training import apply_confidence_threshold, predict_probabilities
 
 
@@ -87,6 +99,9 @@ def run_phase4(
     point_size: float | None = None,
     contract_size: float | None = None,
     confidence_threshold: float | None = None,
+    session_start_hour: int | None = None,
+    session_end_hour: int | None = None,
+    use_session_filter: bool | None = None,
 ) -> dict:
     df = load_feature_frames(instrument, timeframe, feature_set_version)
     if df.empty:
@@ -104,6 +119,12 @@ def run_phase4(
     model_payload = joblib.load(model_path)
     model = model_payload["model"]
     features = model_payload["feature_columns"]
+    strategy_mode = normalize_strategy_mode(model_payload.get("strategy_mode", "trend"))
+    ranging_adx_max = float(model_payload.get("ranging_adx_max", DEFAULT_RANGING_ADX_MAX) or DEFAULT_RANGING_ADX_MAX)
+    if strategy_mode == "ranging":
+        df = ensure_ranging_features(df)
+        splits = chronological_split(df.dropna(subset=["candle_time"]).copy(), embargo_rows=16)
+        test = splits["test"].copy()
     saved_threshold = float(model_payload.get("confidence_threshold", 0.0) or 0.0)
     eff_threshold = (
         float(confidence_threshold)
@@ -114,12 +135,29 @@ def run_phase4(
     stop_atr_mult = float(model_payload.get("stop_atr_multiple", 1.0) or 1.0)
     time_horizon = int(model_payload.get("time_horizon", 16) or 16)
 
+    if use_session_filter is False:
+        eff_session_start, eff_session_end = None, None
+    elif session_start_hour is not None and session_end_hour is not None:
+        eff_session_start, eff_session_end = int(session_start_hour), int(session_end_hour)
+    elif use_session_filter is True:
+        eff_session_start, eff_session_end = (
+            DEFAULT_RANGING_SESSION_HOURS if strategy_mode == "ranging" else DEFAULT_INTRADAY_SESSION_HOURS
+        )
+    elif "session_start_hour" in model_payload or "session_end_hour" in model_payload:
+        eff_session_start = model_payload.get("session_start_hour")
+        eff_session_end = model_payload.get("session_end_hour")
+    else:
+        eff_session_start, eff_session_end = default_session_hours(timeframe, strategy_mode)
+
     test_clean = test.dropna(subset=features, how="all").copy()
     probabilities = predict_probabilities(model, test_clean, features)
     if eff_threshold > 0:
-        test_clean["direction"] = apply_confidence_threshold(probabilities, eff_threshold).values
+        pred_series = apply_confidence_threshold(probabilities, eff_threshold)
     else:
-        test_clean["direction"] = model.predict(test_clean[features])
+        pred_series = pd.Series(model.predict(test_clean[features]), index=test_clean.index)
+    if strategy_mode == "ranging":
+        pred_series = apply_ranging_regime_filter(pred_series, test_clean, adx_max=ranging_adx_max)
+    test_clean["direction"] = pred_series.values
 
     model_result = run_backtest(
         df,
@@ -134,8 +172,13 @@ def run_phase4(
         target_atr_multiple=target_atr_mult,
         stop_atr_multiple=stop_atr_mult,
         time_horizon=time_horizon,
+        session_start_hour=eff_session_start,
+        session_end_hour=eff_session_end,
     )
-    rule_signals = rule_baseline(test)
+    if strategy_mode == "ranging":
+        rule_signals = ranging_rule_baseline(test, adx_max=ranging_adx_max)
+    else:
+        rule_signals = rule_baseline(test)
     rule_result = run_backtest(
         df,
         rule_signals,
@@ -149,12 +192,16 @@ def run_phase4(
         target_atr_multiple=target_atr_mult,
         stop_atr_multiple=stop_atr_mult,
         time_horizon=time_horizon,
+        session_start_hour=eff_session_start,
+        session_end_hour=eff_session_end,
     )
 
     return {
         "instrument": instrument,
         "timeframe": timeframe,
         "model_type": model_payload.get("model_type", "logistic"),
+        "strategy_mode": strategy_mode,
+        "ranging_adx_max": ranging_adx_max if strategy_mode == "ranging" else None,
         "use_multitf": bool(model_payload.get("use_multitf", False)),
         "confidence_threshold": eff_threshold,
         "test_range": [
@@ -163,6 +210,8 @@ def run_phase4(
         ],
         "assumptions": {
             "initial_equity": initial_equity,
+            "strategy_mode": strategy_mode,
+            "ranging_adx_max": ranging_adx_max if strategy_mode == "ranging" else None,
             "spread_points": eff_spread,
             "commission_per_contract": commission_per_contract,
             "swap_per_contract_per_day": swap_per_contract_per_day,
@@ -173,6 +222,8 @@ def run_phase4(
             "target_atr_multiple": target_atr_mult,
             "stop_atr_multiple": stop_atr_mult,
             "confidence_threshold": eff_threshold,
+            "session_start_hour": eff_session_start,
+            "session_end_hour": eff_session_end,
             "intrabar_rule": "If stop and target are both touched, stop is filled first",
         },
         "model_backtest": model_result,
@@ -194,6 +245,9 @@ def main():
     parser.add_argument("--point-size", type=float, default=None)
     parser.add_argument("--contract-size", type=float, default=None)
     parser.add_argument("--confidence-threshold", type=float, default=None)
+    parser.add_argument("--session-start-hour", type=int, default=None, help="UTC start hour (inclusive) for session filter")
+    parser.add_argument("--session-end-hour", type=int, default=None, help="UTC end hour (exclusive) for session filter")
+    parser.add_argument("--no-session-filter", action="store_true", help="Disable session filter")
     parser.add_argument("--report")
     args = parser.parse_args()
 
@@ -210,6 +264,9 @@ def main():
         point_size=args.point_size,
         contract_size=args.contract_size,
         confidence_threshold=args.confidence_threshold,
+        session_start_hour=args.session_start_hour,
+        session_end_hour=args.session_end_hour,
+        use_session_filter=(False if args.no_session_filter else None),
     )
     text = json.dumps(report, indent=2, default=str)
     print(text)

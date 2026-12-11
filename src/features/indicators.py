@@ -62,6 +62,24 @@ def add_basic_features(df: pd.DataFrame) -> pd.DataFrame:
     out["return_4"] = out["close"].pct_change(4)
     out["return_16"] = out["close"].pct_change(16)
 
+    # Sideway / ranging & mean-reversion stationary features
+    sma_20 = out["close"].rolling(20).mean()
+    std_20 = out["close"].rolling(20).std(ddof=0)
+    bb_upper = sma_20 + 2.0 * std_20
+    bb_lower = sma_20 - 2.0 * std_20
+    bb_band = (bb_upper - bb_lower).replace(0, np.nan)
+    out["bb_pct_b"] = (out["close"] - bb_lower) / bb_band
+    out["bb_width_pct"] = (bb_upper - bb_lower) / sma_20.replace(0, np.nan)
+    out["zscore_20"] = (out["close"] - sma_20) / std_20.replace(0, np.nan)
+
+    low_14 = out["low"].rolling(14).min()
+    high_14 = out["high"].rolling(14).max()
+    out["stoch_k_14"] = (out["close"] - low_14) / (high_14 - low_14).replace(0, np.nan) * 100.0
+
+    prev_range_20 = (previous_high - previous_low).replace(0, np.nan)
+    out["range_pos_20"] = (out["close"] - previous_low) / prev_range_20
+    out["ema_slope_abs"] = out["ema_slope_20"].abs()
+
     if "candle_time" in out.columns:
         ts = pd.to_datetime(out["candle_time"], utc=True, errors="coerce")
         hour = ts.dt.hour + ts.dt.minute / 60.0
