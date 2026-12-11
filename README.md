@@ -131,6 +131,7 @@ python -m pytest -q
 
 ## Dokumentasi terkait
 
+- [Panduan pembuatan & cara kerja model](./docs/MODEL_GUIDE.md)
 - [Rencana dashboard](./docs/DASHBOARD_PLAN.md)
 - [Runbook Fase 7](./docs/PHASE7_RUNBOOK.md)
 

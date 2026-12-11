@@ -168,3 +168,59 @@ def test_report_loader_only_reads_phase4_json_inside_artifacts(tmp_path):
     outside.write_text("{}", encoding="utf-8")
     with pytest.raises(ValueError):
         repository.load_backtest_report(outside, tmp_path)
+
+
+def test_repository_reads_backtest_reports_by_instrument_and_timeframe(dashboard_db):
+    with dashboard_db.begin() as connection:
+        connection.execute(text("""
+            CREATE TABLE backtest_reports (
+                report_id INTEGER PRIMARY KEY,
+                instrument_id INTEGER,
+                timeframe TEXT,
+                model_version TEXT,
+                model_type TEXT,
+                use_multitf BOOLEAN,
+                confidence_threshold REAL,
+                report_path TEXT,
+                test_start TEXT,
+                test_end TEXT,
+                assumptions TEXT,
+                model_metrics TEXT,
+                rule_metrics TEXT,
+                created_at TEXT
+            )
+        """))
+        connection.execute(text("""
+            INSERT INTO backtest_reports VALUES
+                (:id, :iid, :tf, :ver, :mtype, :mtf, :thr, :path,
+                 :ts, :te, :assump, :mmet, :rmet, :created)
+        """), [
+            {
+                "id": 1, "iid": 1, "tf": "M15", "ver": "phase3-lgbm-v1",
+                "mtype": "lightgbm", "mtf": 1, "thr": 0.55,
+                "path": "artifacts/phase4-report-xauusd-m15-phase3-lgbm-v1.json",
+                "ts": "2026-02-01", "te": "2026-12-10",
+                "assump": '{"initial_equity":10000}',
+                "mmet": '{"trade_count":100,"net_pnl":250.5,"win_rate":42.0}',
+                "rmet": '{"trade_count":200,"net_pnl":-50.0,"win_rate":30.0}',
+                "created": "2026-12-10 23:00:00+00:00",
+            },
+            {
+                "id": 2, "iid": 1, "tf": "H1", "ver": "phase3-v1",
+                "mtype": "logistic", "mtf": 0, "thr": 0.0,
+                "path": "artifacts/phase4-report-xauusd-h1-phase3-v1.json",
+                "ts": "2026-02-01", "te": "2026-12-10",
+                "assump": '{"initial_equity":10000}',
+                "mmet": '{"trade_count":50,"net_pnl":100.0,"win_rate":38.0}',
+                "rmet": '{}',
+                "created": "2026-12-10 22:00:00+00:00",
+            },
+        ])
+
+    m15_only = repository.get_backtest_reports("XAUUSD", "M15", db=dashboard_db)
+    assert len(m15_only) == 1
+    assert m15_only[0]["model_type"] == "lightgbm"
+    assert m15_only[0]["model_metrics"]["net_pnl"] == 250.5
+
+    all_tf = repository.get_backtest_reports("XAUUSD", None, db=dashboard_db)
+    assert len(all_tf) == 2

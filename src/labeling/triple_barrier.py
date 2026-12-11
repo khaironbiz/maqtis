@@ -13,6 +13,12 @@ def add_triple_barrier_labels(
     time_horizon: int = 16,
     atr_column: str = "atr_14",
 ) -> pd.DataFrame:
+    """Symmetric triple-barrier labeling aligned with backtest TP/SL rules.
+
+    - BUY: a long trade (TP = +target*ATR, SL = -stop*ATR) hits TP before SL within time_horizon.
+    - SELL: a short trade (TP = -target*ATR, SL = +stop*ATR) hits TP before SL within time_horizon.
+    - FLAT: neither succeeds, or both long and short hit targets/stops conservatively on the same candle.
+    """
     if df.empty:
         return df.assign(label=pd.Series(dtype="object"), barrier_hit=pd.Series(dtype="object"))
 
@@ -26,35 +32,79 @@ def add_triple_barrier_labels(
     barrier_hits = [pd.NA] * len(out)
 
     close = out["close"].astype(float)
+    highs = out["high"].astype(float)
+    lows = out["low"].astype(float)
     atr = out[atr_column].astype(float)
 
     for i in range(len(out)):
-        if pd.isna(atr.iloc[i]) or atr.iloc[i] <= 0:
+        atr_val = float(atr.iloc[i]) if pd.notna(atr.iloc[i]) else float("nan")
+        if pd.isna(atr_val) or atr_val <= 0:
             continue
 
         entry = float(close.iloc[i])
-        upper = entry + target_atr_multiple * float(atr.iloc[i])
-        lower = entry - stop_atr_multiple * float(atr.iloc[i])
+        long_tp = entry + target_atr_multiple * atr_val
+        long_sl = entry - stop_atr_multiple * atr_val
+        short_tp = entry - target_atr_multiple * atr_val
+        short_sl = entry + stop_atr_multiple * atr_val
+
         end = min(i + time_horizon + 1, len(out))
+        long_outcome = None   # "WIN", "LOSS", "SAME_CANDLE"
+        short_outcome = None  # "WIN", "LOSS", "SAME_CANDLE"
+        long_bar = end
+        short_bar = end
 
         for j in range(i + 1, end):
-            future_high = float(out["high"].iloc[j])
-            future_low = float(out["low"].iloc[j])
-            upper_hit = future_high >= upper
-            lower_hit = future_low <= lower
+            h = float(highs.iloc[j])
+            l = float(lows.iloc[j])
 
-            if upper_hit and lower_hit:
-                labels[i] = LABEL_FLAT
-                barrier_hits[i] = "SAME_CANDLE_CONSERVATIVE"
+            if long_outcome is None:
+                l_tp = h >= long_tp
+                l_sl = l <= long_sl
+                if l_tp and l_sl:
+                    long_outcome = "SAME_CANDLE"
+                    long_bar = j
+                elif l_sl:
+                    long_outcome = "LOSS"
+                    long_bar = j
+                elif l_tp:
+                    long_outcome = "WIN"
+                    long_bar = j
+
+            if short_outcome is None:
+                s_tp = l <= short_tp
+                s_sl = h >= short_sl
+                if s_tp and s_sl:
+                    short_outcome = "SAME_CANDLE"
+                    short_bar = j
+                elif s_sl:
+                    short_outcome = "LOSS"
+                    short_bar = j
+                elif s_tp:
+                    short_outcome = "WIN"
+                    short_bar = j
+
+            if long_outcome is not None and short_outcome is not None:
                 break
-            if upper_hit:
+
+        if long_outcome == "WIN" and short_outcome != "WIN":
+            labels[i] = LABEL_BUY
+            barrier_hits[i] = "UPPER"
+        elif short_outcome == "WIN" and long_outcome != "WIN":
+            labels[i] = LABEL_SELL
+            barrier_hits[i] = "LOWER"
+        elif long_outcome == "WIN" and short_outcome == "WIN":
+            if long_bar < short_bar:
                 labels[i] = LABEL_BUY
                 barrier_hits[i] = "UPPER"
-                break
-            if lower_hit:
+            elif short_bar < long_bar:
                 labels[i] = LABEL_SELL
                 barrier_hits[i] = "LOWER"
-                break
+            else:
+                labels[i] = LABEL_FLAT
+                barrier_hits[i] = "SAME_CANDLE_CONSERVATIVE"
+        elif long_outcome == "SAME_CANDLE" or short_outcome == "SAME_CANDLE":
+            labels[i] = LABEL_FLAT
+            barrier_hits[i] = "SAME_CANDLE_CONSERVATIVE"
         else:
             labels[i] = LABEL_FLAT
             barrier_hits[i] = "TIME"

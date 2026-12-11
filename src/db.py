@@ -317,3 +317,67 @@ def persist_system_event(
             "payload": json.dumps(payload or {}, default=str),
         })
     return 1
+
+
+def persist_backtest_report(
+    *,
+    instrument_code: str,
+    timeframe: str,
+    report_path: str,
+    model_version: str | None = None,
+    model_type: str = "logistic",
+    use_multitf: bool = False,
+    confidence_threshold: float = 0.0,
+    test_start: datetime | None = None,
+    test_end: datetime | None = None,
+    assumptions: dict | None = None,
+    model_metrics: dict | None = None,
+    rule_metrics: dict | None = None,
+) -> int:
+    normalized_path = str(report_path).replace("\\", "/")
+    with engine.begin() as conn:
+        iid = conn.execute(
+            text("SELECT instrument_id FROM instruments WHERE code=:c"),
+            {"c": instrument_code},
+        ).scalar_one_or_none()
+        if iid is None:
+            raise ValueError(f"Instrument {instrument_code!r} is not registered in schema.sql")
+        row_id = conn.execute(text("""
+            INSERT INTO backtest_reports
+                (instrument_id, timeframe, model_version, model_type, use_multitf,
+                 confidence_threshold, report_path, test_start, test_end,
+                 assumptions, model_metrics, rule_metrics)
+            VALUES
+                (:iid, :tf, :model_version, :model_type, :use_multitf,
+                 :confidence_threshold, :report_path, :test_start, :test_end,
+                 CAST(:assumptions AS JSONB), CAST(:model_metrics AS JSONB),
+                 CAST(:rule_metrics AS JSONB))
+            ON CONFLICT (report_path) DO UPDATE SET
+                instrument_id = EXCLUDED.instrument_id,
+                timeframe = EXCLUDED.timeframe,
+                model_version = EXCLUDED.model_version,
+                model_type = EXCLUDED.model_type,
+                use_multitf = EXCLUDED.use_multitf,
+                confidence_threshold = EXCLUDED.confidence_threshold,
+                test_start = EXCLUDED.test_start,
+                test_end = EXCLUDED.test_end,
+                assumptions = EXCLUDED.assumptions,
+                model_metrics = EXCLUDED.model_metrics,
+                rule_metrics = EXCLUDED.rule_metrics,
+                created_at = NOW()
+            RETURNING report_id
+        """), {
+            "iid": iid,
+            "tf": timeframe,
+            "model_version": model_version,
+            "model_type": model_type,
+            "use_multitf": bool(use_multitf),
+            "confidence_threshold": float(confidence_threshold),
+            "report_path": normalized_path,
+            "test_start": test_start,
+            "test_end": test_end,
+            "assumptions": json.dumps(assumptions or {}, default=str),
+            "model_metrics": json.dumps(model_metrics or {}, default=str),
+            "rule_metrics": json.dumps(rule_metrics or {}, default=str),
+        }).scalar_one()
+    return int(row_id)

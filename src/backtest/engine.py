@@ -20,6 +20,9 @@ def calculate_metrics(trades: list[dict], initial_equity: float, candles: int) -
             "total_cost": 0.0,
             "wins": 0,
             "losses": 0,
+            "avg_holding_bars": 0.0,
+            "avg_holding_bars_win": 0.0,
+            "avg_holding_bars_loss": 0.0,
         }
 
     trade_frame = pd.DataFrame(trades)
@@ -44,6 +47,9 @@ def calculate_metrics(trades: list[dict], initial_equity: float, candles: int) -
             sortino = float(returns.mean() / downside_std * math.sqrt(len(returns)))
 
     exposure_bars = sum(int(trade["holding_bars"]) for trade in trades)
+    holding_bars = trade_frame["holding_bars"].astype(float)
+    win_bars = holding_bars[net > 0]
+    loss_bars = holding_bars[net < 0]
     return {
         "trade_count": int(len(trades)),
         "net_pnl": float(net.sum()),
@@ -59,6 +65,9 @@ def calculate_metrics(trades: list[dict], initial_equity: float, candles: int) -
         "total_cost": float(trade_frame["cost"].sum()),
         "wins": int(len(wins)),
         "losses": int(len(losses)),
+        "avg_holding_bars": float(holding_bars.mean()) if len(holding_bars) else 0.0,
+        "avg_holding_bars_win": float(win_bars.mean()) if len(win_bars) else 0.0,
+        "avg_holding_bars_loss": float(loss_bars.mean()) if len(loss_bars) else 0.0,
     }
 
 
@@ -76,6 +85,8 @@ def run_backtest(
     point_size: float = 0.01,
     volume: float = 0.01,
     time_horizon: int = 16,
+    target_atr_multiple: float = 2.0,
+    stop_atr_multiple: float = 1.0,
 ) -> dict:
     if df.empty:
         return {"metrics": calculate_metrics([], initial_equity, 0), "trades": []}
@@ -104,14 +115,16 @@ def run_backtest(
 
         spread_cost = spread_points * point_size
         slippage_cost = slippage_points * point_size
+        # Enter at the open of candle i+1 (the first price available after candle i closes)
+        base_entry = float(entry_row["open"])
         if direction == "BUY":
-            entry_price = float(entry_row["close"]) + spread_cost / 2 + slippage_cost
-            stop = entry_price - atr
-            target = entry_price + 2 * atr
+            entry_price = base_entry + spread_cost / 2 + slippage_cost
+            stop = entry_price - stop_atr_multiple * atr
+            target = entry_price + target_atr_multiple * atr
         else:
-            entry_price = float(entry_row["close"]) - spread_cost / 2 - slippage_cost
-            stop = entry_price + atr
-            target = entry_price - 2 * atr
+            entry_price = base_entry - spread_cost / 2 - slippage_cost
+            stop = entry_price + stop_atr_multiple * atr
+            target = entry_price - target_atr_multiple * atr
 
         exit_price = None
         exit_reason = "TIME"

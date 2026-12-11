@@ -1,16 +1,39 @@
 from pathlib import Path
-import json
 import joblib
 import numpy as np
 import pandas as pd
+from sklearn.base import BaseEstimator, ClassifierMixin
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import balanced_accuracy_score, classification_report, log_loss
 from sklearn.pipeline import Pipeline
-from sklearn.impute import SimpleImputer
-from sklearn.preprocessing import StandardScaler
-from sklearn.linear_model import LogisticRegression
+from sklearn.preprocessing import LabelEncoder, StandardScaler
+from sklearn.utils.class_weight import compute_sample_weight
 
 from src.labeling.triple_barrier import chronological_split
 
+
+STATIONARY_FEATURE_COLUMNS = [
+    "atr_pct",
+    "atr_percentile_100",
+    "rsi_14",
+    "close_vs_ema20_atr",
+    "close_vs_ema50_atr",
+    "ema_spread_atr",
+    "ema_slope_20",
+    "candle_body_ratio",
+    "range_compression",
+    "breakout_distance_up",
+    "breakout_distance_down",
+    "macd_atr",
+    "macd_hist_atr",
+    "adx_14",
+    "return_1",
+    "return_4",
+    "return_16",
+    "hour_sin",
+    "hour_cos",
+]
 
 DEFAULT_FEATURE_COLUMNS = [
     "atr_14",
@@ -29,16 +52,193 @@ DEFAULT_FEATURE_COLUMNS = [
     "adx_14",
 ]
 
+HIGHER_TIMEFRAME_PREFIXES = ("D1_", "H4_", "H1_")
+SUPPORTED_MODEL_TYPES = ("logistic", "lightgbm", "xgboost")
+
+
+class StringLabelXGBClassifier(BaseEstimator, ClassifierMixin):
+    """Wraps XGBClassifier so it accepts/returns string class labels like sklearn models."""
+
+    def __init__(self, **xgb_params):
+        self.xgb_params = xgb_params
+
+    def fit(self, X, y):
+        from xgboost import XGBClassifier
+
+        self._encoder = LabelEncoder()
+        y_encoded = self._encoder.fit_transform(y)
+        self.classes_ = self._encoder.classes_
+        sample_weight = compute_sample_weight(class_weight="balanced", y=y_encoded)
+        self._clf = XGBClassifier(**self.xgb_params)
+        self._clf.fit(X, y_encoded, sample_weight=sample_weight)
+        return self
+
+    def predict(self, X):
+        encoded = self._clf.predict(X)
+        return self._encoder.inverse_transform(encoded.astype(int))
+
+    def predict_proba(self, X):
+        return self._clf.predict_proba(X)
+
+
+def select_feature_columns(df: pd.DataFrame, *, use_multitf: bool = False) -> list[str]:
+    # Prefer scale-invariant stationary features when present; fallback to legacy columns.
+    if "atr_pct" in df.columns and "close_vs_ema20_atr" in df.columns:
+        pool = STATIONARY_FEATURE_COLUMNS
+    else:
+        pool = DEFAULT_FEATURE_COLUMNS
+    base_cols = [column for column in pool if column in df.columns]
+    if not use_multitf:
+        return base_cols
+    multitf_cols = [
+        f"{prefix}{column}"
+        for prefix in HIGHER_TIMEFRAME_PREFIXES
+        for column in pool
+        if f"{prefix}{column}" in df.columns
+    ]
+    return base_cols + multitf_cols
+
+
+def build_classifier(model_type: str = "logistic"):
+    normalized = model_type.strip().lower()
+    if normalized == "logistic":
+        return Pipeline([
+            ("imputer", SimpleImputer(strategy="median")),
+            ("scale", StandardScaler()),
+            ("model", LogisticRegression(
+                max_iter=2000,
+                class_weight="balanced",
+            )),
+        ])
+    if normalized == "lightgbm":
+        from lightgbm import LGBMClassifier
+
+        return Pipeline([
+            ("imputer", SimpleImputer(strategy="median")),
+            ("model", LGBMClassifier(
+                n_estimators=300,
+                learning_rate=0.05,
+                num_leaves=31,
+                subsample_for_bin=50000,
+                colsample_bytree=0.8,
+                subsample=0.8,
+                subsample_freq=1,
+                min_child_samples=40,
+                class_weight="balanced",
+                random_state=42,
+                n_jobs=-1,
+                verbose=-1,
+            )),
+        ])
+    if normalized == "xgboost":
+        return Pipeline([
+            ("imputer", SimpleImputer(strategy="median")),
+            ("model", StringLabelXGBClassifier(
+                n_estimators=300,
+                learning_rate=0.05,
+                max_depth=5,
+                subsample=0.8,
+                colsample_bytree=0.8,
+                min_child_weight=10,
+                eval_metric="mlogloss",
+                random_state=42,
+                n_jobs=-1,
+            )),
+        ])
+    raise ValueError(f"Unsupported model_type: {model_type!r}. Choose from {SUPPORTED_MODEL_TYPES}")
+
 
 def build_baseline_classifier():
-    return Pipeline([
-        ("imputer", SimpleImputer(strategy="median")),
-        ("scale", StandardScaler()),
-        ("model", LogisticRegression(
-            max_iter=2000,
-            class_weight="balanced",
-        )),
-    ])
+    return build_classifier("logistic")
+
+
+def apply_confidence_threshold(
+    probabilities: pd.DataFrame,
+    threshold: float = 0.0,
+) -> pd.Series:
+    """Emit BUY/SELL only when directional probability meets threshold; otherwise FLAT."""
+    if probabilities.empty:
+        return pd.Series(dtype="object", index=probabilities.index)
+
+    buy = probabilities["BUY"].to_numpy(dtype=float) if "BUY" in probabilities.columns else np.zeros(len(probabilities))
+    sell = probabilities["SELL"].to_numpy(dtype=float) if "SELL" in probabilities.columns else np.zeros(len(probabilities))
+
+    if threshold <= 0:
+        idx = probabilities.to_numpy(dtype=float).argmax(axis=1)
+        classes = list(probabilities.columns)
+        return pd.Series([str(classes[i]) for i in idx], index=probabilities.index, dtype="object")
+
+    labels = []
+    for p_buy, p_sell in zip(buy, sell):
+        if p_buy >= threshold and p_buy > p_sell:
+            labels.append("BUY")
+        elif p_sell >= threshold and p_sell > p_buy:
+            labels.append("SELL")
+        else:
+            labels.append("FLAT")
+    return pd.Series(labels, index=probabilities.index, dtype="object")
+
+
+def tune_confidence_threshold(
+    validation_df: pd.DataFrame,
+    probabilities: pd.DataFrame,
+    *,
+    candidates: tuple[float, ...] = (0.45, 0.50, 0.55, 0.60, 0.65, 0.70),
+    min_trades: int = 15,
+    point_size: float = 0.01,
+    contract_size: float = 100.0,
+    spread_points: float = 20.0,
+    slippage_points: float = 5.0,
+    target_atr_multiple: float = 2.0,
+    stop_atr_multiple: float = 1.0,
+    time_horizon: int = 16,
+) -> dict:
+    """Select the confidence threshold with highest validation expectancy (or profit factor) with >= min_trades."""
+    from src.backtest.engine import run_backtest
+
+    evaluations = []
+    for threshold in candidates:
+        signals = pd.DataFrame({
+            "candle_time": validation_df["candle_time"].reset_index(drop=True),
+            "direction": apply_confidence_threshold(probabilities, threshold).reset_index(drop=True),
+        })
+        result = run_backtest(
+            validation_df,
+            signals,
+            point_size=point_size,
+            contract_size=contract_size,
+            spread_points=spread_points,
+            slippage_points=slippage_points,
+            target_atr_multiple=target_atr_multiple,
+            stop_atr_multiple=stop_atr_multiple,
+            time_horizon=time_horizon,
+        )
+        metrics = result["metrics"]
+        evaluations.append({
+            "threshold": float(threshold),
+            "trade_count": int(metrics["trade_count"]),
+            "net_pnl": float(metrics["net_pnl"]),
+            "profit_factor": float(metrics["profit_factor"]),
+            "win_rate": float(metrics["win_rate"]),
+            "expectancy": float(metrics["expectancy"]),
+        })
+
+    eligible = [item for item in evaluations if item["trade_count"] >= min_trades]
+    if eligible:
+        best = max(eligible, key=lambda item: (item["expectancy"], item["profit_factor"], item["net_pnl"]))
+        selected = best["threshold"]
+    else:
+        non_empty = [item for item in evaluations if item["trade_count"] > 0]
+        selected = (
+            max(non_empty, key=lambda item: (item["expectancy"], item["net_pnl"]))["threshold"]
+            if non_empty
+            else 0.55
+        )
+
+    return {
+        "selected_threshold": float(selected),
+        "candidates": evaluations,
+    }
 
 
 def train_chronological_baseline(
@@ -46,13 +246,18 @@ def train_chronological_baseline(
     *,
     feature_columns: list[str] | None = None,
     artifact_path: str | Path | None = None,
+    model_type: str = "logistic",
+    use_multitf: bool = False,
+    confidence_threshold: float | None = None,
+    instrument_specs: dict | None = None,
+    target_atr_multiple: float = 2.0,
+    stop_atr_multiple: float = 1.0,
+    time_horizon: int = 16,
 ) -> dict:
     if df.empty:
         raise ValueError("Cannot train on an empty dataframe")
 
-    features = feature_columns or [
-        column for column in DEFAULT_FEATURE_COLUMNS if column in df.columns
-    ]
+    features = feature_columns or select_feature_columns(df, use_multitf=use_multitf)
     if not features:
         raise ValueError("No model feature columns are available")
     if "label" not in df.columns:
@@ -69,7 +274,7 @@ def train_chronological_baseline(
     if train["label"].nunique() < 2:
         raise ValueError("Training split needs at least two label classes")
 
-    model = build_baseline_classifier()
+    model = build_classifier(model_type)
     model.fit(train[features], train["label"])
 
     def evaluate(split):
@@ -98,12 +303,39 @@ def train_chronological_baseline(
     validation_metrics = evaluate(validation)
     test_metrics = evaluate(test)
 
+    threshold_tuning = None
+    effective_threshold = 0.0
+    if confidence_threshold is not None and confidence_threshold > 0:
+        effective_threshold = float(confidence_threshold)
+    elif confidence_threshold == 0.0:
+        # Auto-tune on validation set
+        val_probs = predict_probabilities(model, validation, features)
+        specs = instrument_specs or {}
+        threshold_tuning = tune_confidence_threshold(
+            validation,
+            val_probs,
+            point_size=float(specs.get("point_size", 0.01)),
+            contract_size=float(specs.get("contract_size", 100.0)),
+            spread_points=float(specs.get("spread_points", 20.0)),
+            slippage_points=float(specs.get("slippage_points", 5.0)),
+            target_atr_multiple=target_atr_multiple,
+            stop_atr_multiple=stop_atr_multiple,
+            time_horizon=time_horizon,
+        )
+        effective_threshold = threshold_tuning["selected_threshold"]
+
     artifact_uri = None
     if artifact_path:
         path = Path(artifact_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         joblib.dump({
             "model": model,
+            "model_type": model_type,
+            "use_multitf": use_multitf,
+            "confidence_threshold": effective_threshold,
+            "target_atr_multiple": target_atr_multiple,
+            "stop_atr_multiple": stop_atr_multiple,
+            "time_horizon": time_horizon,
             "feature_columns": features,
             "feature_set_version": "v1-basic-multitf",
             "training_range": [
@@ -113,8 +345,11 @@ def train_chronological_baseline(
         }, path)
         artifact_uri = str(path.resolve())
 
-    return {
+    result = {
         "artifact_uri": artifact_uri,
+        "model_type": model_type,
+        "use_multitf": use_multitf,
+        "confidence_threshold": effective_threshold,
         "feature_columns": features,
         "classes": [str(value) for value in model.classes_.tolist()],
         "training_range": [
@@ -135,6 +370,9 @@ def train_chronological_baseline(
             test["candle_time"].max().isoformat(),
         ],
     }
+    if threshold_tuning is not None:
+        result["threshold_tuning"] = threshold_tuning
+    return result
 
 
 def predict_probabilities(model, df: pd.DataFrame, feature_columns: list[str]) -> pd.DataFrame:

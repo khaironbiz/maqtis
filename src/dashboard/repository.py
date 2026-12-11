@@ -224,10 +224,55 @@ def list_backtest_reports(directory: str | Path = "artifacts") -> list[Path]:
     if not reports.is_dir():
         return []
     return sorted(
-        (path for path in reports.glob("phase4-report*.json") if path.is_file()),
+        (path for path in reports.glob("*phase4-report*.json") if path.is_file()),
         key=lambda path: path.stat().st_mtime,
         reverse=True,
     )
+
+
+def get_backtest_reports(
+    instrument_code: str,
+    timeframe: str | None = None,
+    db: Engine | None = None,
+) -> list[dict]:
+    if timeframe:
+        sql = """
+            SELECT b.report_id, i.code AS instrument, b.timeframe,
+                   b.model_version, b.model_type, b.use_multitf,
+                   b.confidence_threshold, b.report_path,
+                   b.test_start, b.test_end,
+                   b.assumptions, b.model_metrics, b.rule_metrics,
+                   b.created_at
+            FROM backtest_reports b
+            JOIN instruments i ON i.instrument_id = b.instrument_id
+            WHERE i.code = :instrument AND b.timeframe = :timeframe
+            ORDER BY b.created_at DESC
+        """
+        params = {"instrument": instrument_code, "timeframe": timeframe}
+    else:
+        sql = """
+            SELECT b.report_id, i.code AS instrument, b.timeframe,
+                   b.model_version, b.model_type, b.use_multitf,
+                   b.confidence_threshold, b.report_path,
+                   b.test_start, b.test_end,
+                   b.assumptions, b.model_metrics, b.rule_metrics,
+                   b.created_at
+            FROM backtest_reports b
+            JOIN instruments i ON i.instrument_id = b.instrument_id
+            WHERE i.code = :instrument
+            ORDER BY b.created_at DESC
+        """
+        params = {"instrument": instrument_code}
+    rows = _read(sql, params, db=db)
+    results = []
+    for row in rows:
+        item = dict(row)
+        for field in ("assumptions", "model_metrics", "rule_metrics"):
+            value = item.get(field)
+            if isinstance(value, str):
+                item[field] = json.loads(value)
+        results.append(item)
+    return results
 
 
 def load_backtest_report(path: str | Path, directory: str | Path = "artifacts") -> dict:
@@ -236,12 +281,12 @@ def load_backtest_report(path: str | Path, directory: str | Path = "artifacts") 
     candidate = candidate.resolve()
     if candidate.parent != root:
         raise ValueError("Backtest report must be located in the artifacts directory")
-    if candidate.name != "phase4-report.json" and not candidate.name.startswith("phase4-report-"):
+    if "phase4-report" not in candidate.name:
         raise ValueError("Only Phase 4 report files can be loaded")
     if candidate.suffix.lower() != ".json":
         raise ValueError("Backtest report must be JSON")
-    if candidate.stat().st_size > 2_000_000:
-        raise ValueError("Backtest report exceeds the 2 MB dashboard limit")
+    if candidate.stat().st_size > 25_000_000:
+        raise ValueError("Backtest report exceeds the 25 MB dashboard limit")
     with candidate.open("r", encoding="utf-8") as file:
         report = json.load(file)
     if not isinstance(report, dict):

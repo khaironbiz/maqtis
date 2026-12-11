@@ -1,19 +1,21 @@
 import argparse
 import json
-from datetime import datetime
 from pathlib import Path
 
+import joblib
 import pandas as pd
 
+from src.backtest.phase4 import get_instrument_specs
 from src.db import (
     load_feature_frames,
     persist_model_run,
     persist_predictions,
 )
 from src.features.indicators import add_basic_features
-from src.labeling.triple_barrier import add_triple_barrier_labels
-from src.labeling.triple_barrier import chronological_split
+from src.labeling.triple_barrier import add_triple_barrier_labels, chronological_split
 from src.models.training import (
+    SUPPORTED_MODEL_TYPES,
+    apply_confidence_threshold,
     predict_probabilities,
     train_chronological_baseline,
 )
@@ -47,6 +49,10 @@ def run_phase3(
     time_horizon: int,
     model_version: str,
     store: bool,
+    *,
+    model_type: str = "logistic",
+    use_multitf: bool = False,
+    confidence_threshold: float | None = 0.0,
 ) -> dict:
     frame = load_feature_frames(instrument, timeframe, feature_set_version)
     if frame.empty:
@@ -68,11 +74,19 @@ def run_phase3(
     training = train_chronological_baseline(
         labeled,
         artifact_path=artifact_path,
+        model_type=model_type,
+        use_multitf=use_multitf,
+        confidence_threshold=confidence_threshold,
+        instrument_specs=get_instrument_specs(instrument),
+        target_atr_multiple=target_atr_multiple,
+        stop_atr_multiple=stop_atr_multiple,
+        time_horizon=time_horizon,
     )
 
-    model_payload = __import__("joblib").load(artifact_path)
+    model_payload = joblib.load(artifact_path)
     model = model_payload["model"]
     features = model_payload["feature_columns"]
+    eff_threshold = float(model_payload.get("confidence_threshold", 0.0) or 0.0)
 
     label_counts = labeled["label"].value_counts(dropna=False).to_dict()
     label_counts = {str(key): int(value) for key, value in label_counts.items()}
@@ -81,6 +95,9 @@ def run_phase3(
         "instrument": instrument,
         "timeframe": timeframe,
         "feature_set_version": feature_set_version,
+        "model_type": model_type,
+        "use_multitf": use_multitf,
+        "confidence_threshold": eff_threshold,
         "row_count": int(len(labeled)),
         "label_counts": label_counts,
         "label_parameters": {
@@ -94,16 +111,20 @@ def run_phase3(
     if store:
         training_start = pd.Timestamp(training["training_range"][0])
         training_end = pd.Timestamp(training["training_range"][1])
+        model_name = f"breakout_{model_type}" if model_type != "logistic" else "breakout_baseline"
         model_id = persist_model_run(
             instrument_code=instrument,
             timeframe=timeframe,
             feature_set_version=feature_set_version,
-            model_name="breakout_baseline",
+            model_name=model_name,
             model_version=model_version,
             artifact_uri=training["artifact_uri"],
             training_start=training_start.to_pydatetime(),
             training_end=training_end.to_pydatetime(),
             validation_metrics={
+                "model_type": model_type,
+                "use_multitf": use_multitf,
+                "confidence_threshold": eff_threshold,
                 "validation": training["validation_metrics"],
                 "test": training["test_metrics"],
             },
@@ -111,11 +132,14 @@ def run_phase3(
         report["stored_model_id"] = model_id
 
         splits = chronological_split(labeled.dropna(subset=["label"]))
-        test = splits["test"]
+        test = splits["test"].copy()
         probability_frame = predict_probabilities(model, test, features)
         for column in probability_frame.columns:
             test[f"probability_{column}"] = probability_frame[column].values
-        test["predicted_label"] = model.predict(test[features])
+        if eff_threshold > 0:
+            test["predicted_label"] = apply_confidence_threshold(probability_frame, eff_threshold).values
+        else:
+            test["predicted_label"] = model.predict(test[features])
         test["barrier_hit"] = test["barrier_hit"].astype(object)
         persisted = persist_predictions(
             model_id,
@@ -129,7 +153,7 @@ def run_phase3(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="MAQTIS Phase 3 labeling and baseline model")
+    parser = argparse.ArgumentParser(description="MAQTIS Phase 3 labeling and model training")
     parser.add_argument("--instrument", default="XAUUSD")
     parser.add_argument("--timeframe", default="M15")
     parser.add_argument("--feature-set-version", default="v1-basic-multitf")
@@ -137,6 +161,14 @@ def main():
     parser.add_argument("--stop-atr-multiple", type=float, default=1.0)
     parser.add_argument("--time-horizon", type=int, default=16)
     parser.add_argument("--model-version", default="phase3-v1")
+    parser.add_argument("--model-type", choices=SUPPORTED_MODEL_TYPES, default="logistic")
+    parser.add_argument("--use-multitf", action="store_true")
+    parser.add_argument(
+        "--confidence-threshold",
+        type=float,
+        default=0.0,
+        help="0.0 = auto-tune on validation set; >0 = fixed directional probability threshold",
+    )
     parser.add_argument("--store", action="store_true")
     parser.add_argument("--report", help="Optional path for JSON report")
     args = parser.parse_args()
@@ -150,6 +182,9 @@ def main():
         args.time_horizon,
         args.model_version,
         args.store,
+        model_type=args.model_type,
+        use_multitf=args.use_multitf,
+        confidence_threshold=args.confidence_threshold,
     )
     text = json.dumps(report, indent=2, default=str)
     print(text)

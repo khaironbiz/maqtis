@@ -129,3 +129,22 @@ CREATE TABLE IF NOT EXISTS system_events (
  level VARCHAR(12) NOT NULL, component VARCHAR(60) NOT NULL, event_type VARCHAR(80) NOT NULL,
  message TEXT NOT NULL, payload JSONB
 );
+
+CREATE TABLE IF NOT EXISTS backtest_reports (
+ report_id BIGSERIAL PRIMARY KEY,
+ instrument_id BIGINT NOT NULL REFERENCES instruments,
+ timeframe VARCHAR(8) NOT NULL,
+ model_version VARCHAR(64),
+ model_type VARCHAR(40) NOT NULL DEFAULT 'logistic',
+ use_multitf BOOLEAN NOT NULL DEFAULT FALSE,
+ confidence_threshold NUMERIC(6,4) NOT NULL DEFAULT 0,
+ report_path TEXT NOT NULL UNIQUE,
+ test_start TIMESTAMPTZ,
+ test_end TIMESTAMPTZ,
+ assumptions JSONB NOT NULL DEFAULT '{}'::jsonb,
+ model_metrics JSONB NOT NULL DEFAULT '{}'::jsonb,
+ rule_metrics JSONB NOT NULL DEFAULT '{}'::jsonb,
+ created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS ix_backtest_reports_lookup
+ ON backtest_reports(instrument_id, timeframe, created_at DESC);

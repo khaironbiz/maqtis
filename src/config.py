@@ -13,6 +13,8 @@ class Settings(BaseSettings):
     execution_mode: str = "DATA_ONLY"
     live_execution_enabled: bool = False
     live_operator_approval: str | None = None
+    telegram_bot_token: str | None = None
+    telegram_chat_id: str | None = None
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     @field_validator("mt5_login", mode="before")

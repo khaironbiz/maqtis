@@ -59,3 +59,6 @@ def test_metrics_handle_winners_and_losses():
     assert metrics["losses"] == 1
     assert metrics["profit_factor"] == 2.0
     assert metrics["exposure_pct"] == 5.0
+    assert metrics["avg_holding_bars"] == 2.5
+    assert metrics["avg_holding_bars_win"] == 2.0
+    assert metrics["avg_holding_bars_loss"] == 3.0

@@ -20,14 +20,19 @@ services:
   app:
     build:
       context: .
+    restart: unless-stopped
     env_file:
       - .env
     environment:
       DATABASE_URL: postgresql+psycopg://postgres:${POSTGRES_PASSWORD:-maqtis_dev_password}@db:5432/maqtis
+    ports:
+      - "${DASHBOARD_PORT:-8501}:8501"
+    volumes:
+      - ./artifacts:/app/artifacts
     depends_on:
       db:
         condition: service_healthy
-    command: ["python", "-m", "pytest", "-q"]
+    command: ["python", "-m", "streamlit", "run", "src/dashboard/app.py", "--server.address", "0.0.0.0", "--server.port", "8501"]
 
 volumes:
   maqtis-postgres:

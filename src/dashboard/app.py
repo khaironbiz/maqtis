@@ -10,8 +10,10 @@ from src.config import settings
 from src.dashboard.formatting import candle_freshness
 from src.dashboard.live_feed import read_live_quote
 from src.dashboard import repository
+from src.dashboard import training_runner
 from src.execution.guard import PersistentKillSwitch
 from src.features.pipeline import compute_quality_report
+from src.notifications import telegram as telegram_notifier
 
 
 logging.basicConfig(level=logging.INFO)
@@ -323,6 +325,80 @@ def show_models(instrument: str, timeframe: str) -> None:
             chart_data = predictions.sort_values("candle_time").tail(250)
             st.line_chart(chart_data.set_index("candle_time")[probability_columns])
 
+    st.divider()
+    st.subheader("Notifikasi Signal Telegram")
+    configured = telegram_notifier.is_telegram_configured()
+    if configured:
+        st.success("Konfigurasi Telegram (`TELEGRAM_BOT_TOKEN` & `TELEGRAM_CHAT_ID`) aktif dari `.env`.")
+    else:
+        st.info(
+            "Tambahkan `TELEGRAM_BOT_TOKEN` dan `TELEGRAM_CHAT_ID` ke file `.env` "
+            "(lalu `docker compose up -d app`) untuk mengaktifkan pengiriman ke Telegram."
+        )
+
+    artifacts = telegram_notifier.list_model_artifacts(instrument, timeframe)
+    if not artifacts:
+        st.caption(f"Belum ada file model `.joblib` untuk {instrument} ({timeframe}).")
+        return
+
+    c_mod, c_flat, c_force = st.columns([2.5, 1.0, 1.0])
+    chosen_model = c_mod.selectbox(
+        "Model untuk signal terbaru",
+        artifacts,
+        format_func=lambda p: p.name,
+        key=f"tg_model_{instrument}_{timeframe}",
+    )
+    send_flat = c_flat.checkbox("Kirim juga jika FLAT", value=False, key="tg_send_flat")
+    force_send = c_force.checkbox("Abaikan anti-duplikat", value=False, key="tg_force_send")
+
+    b1, b2, b3 = st.columns(3)
+    if b1.button("Preview Signal Terbaru", use_container_width=True):
+        try:
+            sig = telegram_notifier.evaluate_latest_signal(
+                instrument=instrument,
+                timeframe=timeframe,
+                model_path=chosen_model,
+            )
+            st.session_state["tg_last_preview"] = sig
+        except Exception as error:
+            st.error(f"Gagal mengevaluasi signal: {error}")
+
+    if b2.button("Kirim Signal ke Telegram", type="primary", disabled=not configured, use_container_width=True):
+        try:
+            res = telegram_notifier.send_latest_signal(
+                instrument=instrument,
+                timeframe=timeframe,
+                model_path=chosen_model,
+                send_flat=send_flat,
+                force=force_send,
+            )
+            st.session_state["tg_last_preview"] = res.get("signal")
+            if res.get("sent"):
+                st.success(f"{res['reason']} (message_id: {res.get('telegram_message_id')})")
+            else:
+                st.warning(res.get("reason", "Signal tidak dikirim."))
+        except Exception as error:
+            st.error(f"Gagal mengirim ke Telegram: {error}")
+
+    if b3.button("Test Koneksi Telegram", disabled=not configured, use_container_width=True):
+        try:
+            now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+            res = telegram_notifier.send_telegram_message(
+                f"✅ <b>MAQTIS Telegram Terhubung</b>\n🕒 {now}\nNotifikasi signal siap digunakan."
+            )
+            st.success(f"Pesan test terkirim! (message_id: {(res.get('result') or {}).get('message_id')})")
+        except Exception as error:
+            st.error(f"Test Telegram gagal: {error}")
+
+    preview = st.session_state.get("tg_last_preview")
+    if preview and preview.get("instrument") == instrument and preview.get("timeframe") == timeframe:
+        p_cols = st.columns(4)
+        p_cols[0].metric("Arah Signal", preview.get("direction", "—"))
+        p_cols[1].metric("Ref Entry", f"{preview.get('entry_price', 0):,.5f}" if instrument not in ("XAUUSD",) else f"{preview.get('entry_price', 0):,.2f}")
+        p_cols[2].metric("Stop Loss", "—" if preview.get("stop_loss") is None else f"{preview['stop_loss']:,.2f}" if instrument == "XAUUSD" else f"{preview['stop_loss']:,.5f}")
+        p_cols[3].metric("Take Profit", "—" if preview.get("take_profit") is None else f"{preview['take_profit']:,.2f}" if instrument == "XAUUSD" else f"{preview['take_profit']:,.5f}")
+        st.caption(f"Candle terakhir: {preview.get('candle_time')} · Model: `{preview.get('model_file')}`")
+
 
 def metric_value(metrics: dict, key: str, default=0):
     value = metrics.get(key, default)
@@ -332,74 +408,176 @@ def metric_value(metrics: dict, key: str, default=0):
         return default
 
 
-def show_backtests() -> None:
-    st.header("Backtest")
+def show_backtests(instrument: str, timeframe: str) -> None:
+    st.header(f"Backtest · {instrument} ({timeframe})")
     st.warning("Backtest bersifat riset, menggunakan asumsi historis, dan bukan rekomendasi trading.")
-    reports = repository.list_backtest_reports()
-    if not reports:
-        st.info("Belum ada laporan Phase 4 pada artifacts/phase4-report*.json.")
-        return
 
-    selected = st.selectbox("Laporan", reports, format_func=lambda path: path.name)
+    show_all_tf = st.checkbox(f"Tampilkan semua timeframe untuk {instrument}", value=False)
     try:
-        report = repository.load_backtest_report(selected)
-    except (OSError, ValueError, json.JSONDecodeError) as error:
-        st.error(f"Laporan tidak dapat dibaca ({type(error).__name__}).")
+        records = repository.get_backtest_reports(
+            instrument,
+            None if show_all_tf else timeframe,
+        )
+    except Exception as error:
+        show_db_error(error)
         return
 
+    if not records:
+        st.info(
+            f"Belum ada laporan backtest tersimpan di database untuk {instrument}"
+            + ("" if show_all_tf else f" / {timeframe}")
+            + ". Jalankan training + backtest melalui menu Panduan training."
+        )
+        return
+
+    st.subheader("Riwayat laporan backtest")
+
+    valid_ids = [rec["report_id"] for rec in records]
+    selected_id = st.session_state.get("selected_backtest_report_id")
+    if selected_id not in valid_ids:
+        selected_id = valid_ids[0]
+        st.session_state["selected_backtest_report_id"] = selected_id
+
+    col_widths = [0.6, 2.0, 0.9, 0.6, 0.8, 0.7, 0.7, 0.9, 0.9, 0.8, 1.0, 1.6, 0.9]
+    headers = [
+        "TF", "Model", "Algoritma", "MTF", "RR", "Thr", "Trade",
+        "Win %", "PF", "DD %", "Net P/L", "Dibuat (UTC)", "Aksi",
+    ]
+    header_cols = st.columns(col_widths)
+    for col, title in zip(header_cols, headers):
+        col.markdown(f"**{title}**")
+
+    for rec in records:
+        m = rec.get("model_metrics") or {}
+        a = rec.get("assumptions") or {}
+        tp_m = float(a.get("target_atr_multiple", 2.0) or 2.0)
+        sl_m = float(a.get("stop_atr_multiple", 1.0) or 1.0)
+        rid = rec["report_id"]
+        is_selected = (rid == selected_id)
+        row_cols = st.columns(col_widths, vertical_alignment="center")
+        row_cols[0].write(str(rec.get("timeframe") or "—"))
+        row_cols[1].write(str(rec.get("model_version") or "—"))
+        row_cols[2].write(str(rec.get("model_type") or "logistic"))
+        row_cols[3].write("Ya" if rec.get("use_multitf") else "Tidak")
+        row_cols[4].write(f"{tp_m:g}:{sl_m:g}")
+        row_cols[5].write(f"{float(rec.get('confidence_threshold') or 0):.2f}")
+        row_cols[6].write(f"{int(m.get('trade_count', 0))}")
+        row_cols[7].write(f"{metric_value(m, 'win_rate'):.2f}")
+        row_cols[8].write(f"{metric_value(m, 'profit_factor'):.3f}")
+        row_cols[9].write(f"{metric_value(m, 'max_drawdown_pct'):.2f}")
+        row_cols[10].write(f"{metric_value(m, 'net_pnl'):,.2f}")
+        row_cols[11].caption(format_utc(rec.get("created_at")))
+        if row_cols[12].button(
+            "Dipilih" if is_selected else "Detail",
+            key=f"bt_detail_{rid}",
+            type="primary" if is_selected else "secondary",
+            use_container_width=True,
+        ):
+            st.session_state["selected_backtest_report_id"] = rid
+            st.rerun()
+
+    selected = next((rec for rec in records if rec["report_id"] == selected_id), records[0])
+    st.divider()
     st.caption(
-        f"{report.get('instrument', 'Instrumen tidak diketahui')} / "
-        f"{report.get('timeframe', 'Timeframe tidak diketahui')} · "
-        f"test {report.get('test_range', ['—', '—'])[0]} – "
-        f"{report.get('test_range', ['—', '—'])[-1]}"
+        f"{selected.get('instrument')} / {selected.get('timeframe')} · "
+        f"model `{selected.get('model_version') or '—'}` ({selected.get('model_type')}) · "
+        f"periode test {format_utc(selected.get('test_start'))} – {format_utc(selected.get('test_end'))} · "
+        f"file `{selected.get('report_path')}`"
     )
-    assumption = report.get("assumptions", {})
+
+    assumption = selected.get("assumptions") or {}
     if assumption:
         with st.expander("Asumsi simulasi", expanded=False):
             st.json(assumption)
 
-    strategies = [
-        ("Model", report.get("model_backtest", {})),
-        ("Rule baseline", report.get("rule_baseline_backtest", {})),
+    # Load trade-level details on demand from physical JSON file in artifacts/
+    report_path = selected.get("report_path")
+    full_report = None
+    report_load_error = None
+    if report_path:
+        try:
+            full_report = repository.load_backtest_report(report_path)
+        except (OSError, ValueError, json.JSONDecodeError) as error:
+            report_load_error = error
+
+    def _holding_bar_stats(metrics: dict, section_key: str) -> tuple[float, float, float]:
+        if "avg_holding_bars_win" in metrics and "avg_holding_bars_loss" in metrics:
+            return (
+                metric_value(metrics, "avg_holding_bars"),
+                metric_value(metrics, "avg_holding_bars_win"),
+                metric_value(metrics, "avg_holding_bars_loss"),
+            )
+        if full_report:
+            trades_list = (full_report.get(section_key) or {}).get("trades") or []
+            if trades_list:
+                tf_df = pd.DataFrame(trades_list)
+                if "holding_bars" in tf_df.columns and "net_pnl" in tf_df.columns:
+                    bars = tf_df["holding_bars"].astype(float)
+                    pnl = tf_df["net_pnl"].astype(float)
+                    win_b = bars[pnl > 0]
+                    loss_b = bars[pnl < 0]
+                    return (
+                        float(bars.mean()) if len(bars) else 0.0,
+                        float(win_b.mean()) if len(win_b) else 0.0,
+                        float(loss_b.mean()) if len(loss_b) else 0.0,
+                    )
+        return (0.0, 0.0, 0.0)
+
+    model_metrics = selected.get("model_metrics") or {}
+    rule_metrics = selected.get("rule_metrics") or {}
+    strategy_cards = [
+        ("Model", model_metrics, "model_backtest"),
+        ("Rule baseline", rule_metrics, "rule_baseline_backtest"),
     ]
-    columns = st.columns(len(strategies))
-    for column, (name, result) in zip(columns, strategies):
-        metrics = result.get("metrics", {})
+    columns = st.columns(len(strategy_cards))
+    for column, (name, metrics, section_key) in zip(columns, strategy_cards):
+        avg_all, avg_win, avg_loss = _holding_bar_stats(metrics, section_key)
         column.subheader(name)
         column.metric("Net P/L", f"{metric_value(metrics, 'net_pnl'):,.2f}")
         column.metric("Profit factor", f"{metric_value(metrics, 'profit_factor'):.3f}")
         column.metric("Win rate", f"{metric_value(metrics, 'win_rate'):.1f}%")
         column.metric("Max drawdown", f"{metric_value(metrics, 'max_drawdown_pct'):.2f}%")
+        column.metric(
+            "Rata-rata holding bar (Profit / Loss)",
+            f"{avg_win:.1f} / {avg_loss:.1f} bar",
+            delta=f"Semua: {avg_all:.1f} bar",
+            delta_color="off",
+        )
         column.caption(
             f"Transaksi: {metrics.get('trade_count', 0)} · "
             f"Expectancy: {metric_value(metrics, 'expectancy'):.2f} · "
             f"Biaya: {metric_value(metrics, 'total_cost'):.2f}"
         )
 
-    selected_strategy = st.selectbox(
-        "Rincian strategi",
-        [name for name, result in strategies if result.get("trades")],
-    ) if any(result.get("trades") for _, result in strategies) else None
-    if selected_strategy:
-        result = dict(strategies)[selected_strategy]
-        trades = pd.DataFrame(result.get("trades", []))
-        if not trades.empty:
-            trades["entry_time"] = pd.to_datetime(trades["entry_time"], utc=True)
-            trades = trades.sort_values("entry_time")
-            initial_equity = metric_value(
-                report.get("assumptions", {}),
-                "initial_equity",
-                10000,
-            )
-            trades["equity"] = initial_equity + trades["net_pnl"].cumsum()
-            st.subheader("Kurva ekuitas simulasi")
-            st.line_chart(trades.set_index("entry_time")["equity"])
-            st.subheader("Transaksi")
-            display = trades.copy()
-            display["entry_time"] = display["entry_time"].map(format_utc)
-            if "exit_time" in display:
-                display["exit_time"] = display["exit_time"].map(format_utc)
-            st.dataframe(display, width="stretch", hide_index=True)
+    if report_load_error is not None:
+        st.warning(f"File detail transaksi tidak tersedia ({report_load_error}). Ringkasan metrik di atas tetap ditampilkan dari database.")
+        return
+
+    if full_report:
+        strategies = [
+            ("Model", full_report.get("model_backtest", {})),
+            ("Rule baseline", full_report.get("rule_baseline_backtest", {})),
+        ]
+        selected_strategy = st.selectbox(
+            "Rincian strategi",
+            [name for name, result in strategies if result.get("trades")],
+        ) if any(result.get("trades") for _, result in strategies) else None
+        if selected_strategy:
+            result = dict(strategies)[selected_strategy]
+            trades = pd.DataFrame(result.get("trades", []))
+            if not trades.empty:
+                trades["entry_time"] = pd.to_datetime(trades["entry_time"], utc=True)
+                trades = trades.sort_values("entry_time")
+                initial_equity = metric_value(assumption, "initial_equity", 10000)
+                trades["equity"] = initial_equity + trades["net_pnl"].cumsum()
+                st.subheader("Kurva ekuitas simulasi")
+                st.line_chart(trades.set_index("entry_time")["equity"])
+                st.subheader("Transaksi")
+                display = trades.copy()
+                display["entry_time"] = display["entry_time"].map(format_utc)
+                if "exit_time" in display:
+                    display["exit_time"] = display["exit_time"].map(format_utc)
+                st.dataframe(display, width="stretch", hide_index=True)
 
 
 def show_risk_demo(instrument: str) -> None:
@@ -508,14 +686,229 @@ def show_audit() -> None:
         st.dataframe(frame, width="stretch", hide_index=True)
 
 
-def show_training_guide() -> None:
-    st.header("Panduan training data dan model")
-    st.warning(
-        "Panduan ini menjalankan training lewat PowerShell. Dashboard hanya menampilkan data "
-        "dan tidak menjalankan job training atau trading."
+def _render_training_status() -> None:
+    status = training_runner.read_training_status()
+    if not status:
+        st.caption("Belum ada job training yang dijalankan dari dashboard.")
+        return
+
+    job_status = status.get("status", "unknown")
+    cfg = status.get("config") or {}
+    label = f"{cfg.get('instrument', '?')} ({cfg.get('timeframe', '?')}) · {cfg.get('model_version', '?')}"
+
+    if job_status == "running":
+        st.info(f"Training sedang berjalan untuk **{label}** — tahap saat ini: **{status.get('current_stage') or '…'}**")
+    elif job_status == "completed":
+        st.success(f"Training selesai untuk **{label}** (selesai: {format_utc(status.get('finished_at'))}).")
+    elif job_status == "failed":
+        st.error(f"Training gagal untuk **{label}**: {status.get('error') or 'Lihat log untuk detail.'}")
+    else:
+        st.warning(f"Status terakhir untuk **{label}**: {job_status}. {status.get('error') or ''}")
+
+    stage_icons = {"pending": "⏳", "running": "🔄", "done": "✅", "failed": "❌"}
+    stages = status.get("stages") or []
+    if stages:
+        cols = st.columns(len(stages))
+        for col, stage in zip(cols, stages):
+            icon = stage_icons.get(stage.get("status"), "•")
+            col.metric(stage.get("label", stage.get("key", "")), f"{icon} {str(stage.get('status', '')).upper()}")
+
+    log_text = training_runner.read_training_log()
+    if log_text:
+        with st.expander("Log proses training", expanded=(job_status in ("running", "failed"))):
+            st.code(log_text, language="text")
+
+
+def show_training_guide(
+    instrument_codes: list[str],
+    default_instrument: str,
+    default_timeframe: str,
+) -> None:
+    st.header("Training data & model")
+    st.info(
+        "Jalankan pipeline fitur, training model baseline, dan backtest langsung dari sini. "
+        "Proses hanya untuk riset/simulasi — tidak ada fungsi submit, modify, close, atau cancel order."
     )
 
-    st.subheader("1. Siapkan lingkungan")
+    running = training_runner.is_job_running()
+
+    tab_auto, tab_manual = st.tabs([
+        "Auto-Optimize (Walk-Forward & Champion–Challenger)",
+        "Training Manual",
+    ])
+
+    with tab_auto:
+        st.markdown(
+            "Menguji kandidat **LightGBM & XGBoost**, pilihan **Rasio Risk-Reward (TP:SL)** (`1.5:1`, `2:1`, `3:1`, `4:1`, `5:1`), "
+            "dan threshold (`0.45–0.60`) menggunakan **3-fold expanding walk-forward** pada 80% data awal, "
+            "lalu membandingkan pemenangnya (**Challenger**) melawan **Champion** terbaik di database pada 20% Test Set."
+        )
+        with st.form("auto_optimize_form"):
+            a1, a2, a3, a4 = st.columns(4)
+            auto_inst = a1.selectbox(
+                "Instrumen",
+                instrument_codes,
+                index=(instrument_codes.index(default_instrument) if default_instrument in instrument_codes else 0),
+                key="auto_inst",
+            )
+            tf_options = list(training_runner.VALID_TIMEFRAMES)
+            auto_tf = a2.selectbox(
+                "Timeframe",
+                tf_options,
+                index=(tf_options.index(default_timeframe) if default_timeframe in tf_options else tf_options.index("H4")),
+                key="auto_tf",
+            )
+            auto_horizon = a3.number_input(
+                "Time horizon (candle)",
+                min_value=1,
+                max_value=500,
+                value=24,
+                step=1,
+                key="auto_horizon",
+                help="Disarankan 24–32 candle saat menguji rasio RR tinggi seperti 3:1 atau 4:1.",
+            )
+            auto_multitf = a4.checkbox("Fitur multi-TF (D1/H4/H1)", value=True, key="auto_multitf")
+            auto_rr = st.multiselect(
+                "Rasio Risk-Reward (TP:SL ATR) yang diuji",
+                list(training_runner.VALID_RR_RATIOS),
+                default=["1.5:1", "2:1", "3:1", "4:1"],
+                key="auto_rr",
+            )
+            auto_refresh_feat = st.checkbox(
+                "Hitung ulang fitur sebelum optimasi (disarankan jika ganti timeframe)",
+                value=True,
+                key="auto_refresh_feat",
+            )
+            auto_submit = st.form_submit_button(
+                "Mulai Auto-Optimize" if not running else "Proses sedang berjalan…",
+                type="primary",
+                disabled=running,
+            )
+
+        if auto_submit:
+            try:
+                training_runner.start_auto_optimize_job(
+                    instrument=auto_inst,
+                    timeframe=auto_tf,
+                    time_horizon=int(auto_horizon),
+                    rr_ratios=auto_rr,
+                    use_multitf=auto_multitf,
+                    refresh_features=auto_refresh_feat,
+                )
+                st.rerun()
+            except (ValueError, RuntimeError) as error:
+                st.error(str(error))
+
+        opt_summary = training_runner.read_auto_optimize_summary(default_instrument, default_timeframe)
+        if opt_summary:
+            promo = opt_summary.get("promotion") or {}
+            decision = promo.get("decision", "UNKNOWN")
+            if decision == "PROMOTED":
+                st.success(f"**{decision}** ({opt_summary.get('model_version')}): {promo.get('reason', '')}")
+            else:
+                st.warning(f"**{decision}** ({opt_summary.get('model_version')}): {promo.get('reason', '')}")
+
+            cands = opt_summary.get("candidates") or []
+            if cands:
+                st.caption(
+                    f"Hasil Walk-Forward terbaru untuk {opt_summary.get('instrument')} / "
+                    f"{opt_summary.get('timeframe')} ({format_utc(opt_summary.get('evaluated_at'))})"
+                )
+                st.dataframe(pd.DataFrame(cands), width="stretch", hide_index=True)
+
+    with tab_manual:
+        with st.form("training_runner_form"):
+            st.subheader("Jalankan training")
+            c1, c2, c3, c4 = st.columns(4)
+            selected_instrument = c1.selectbox(
+                "Instrumen",
+                instrument_codes,
+                index=(instrument_codes.index(default_instrument) if default_instrument in instrument_codes else 0),
+            )
+            tf_options = list(training_runner.VALID_TIMEFRAMES)
+            selected_timeframe = c2.selectbox(
+                "Timeframe",
+                tf_options,
+                index=(tf_options.index(default_timeframe) if default_timeframe in tf_options else tf_options.index("M15")),
+            )
+            model_type = c3.selectbox(
+                "Algoritma model",
+                list(training_runner.VALID_MODEL_TYPES),
+                index=0,
+            )
+            model_version = c4.text_input("Versi model", value="phase3-lgbm-v1")
+
+            m1, m2, m3, m4 = st.columns(4)
+            feature_set_version = m1.text_input("Versi fitur", value="v1-basic-multitf")
+            time_horizon = m2.number_input("Time horizon (candle)", min_value=1, max_value=500, value=24, step=1)
+            target_atr_multiple = m3.number_input(
+                "Target TP (× ATR)", min_value=0.5, max_value=10.0, value=2.0, step=0.5
+            )
+            stop_atr_multiple = m4.number_input(
+                "Stop SL (× ATR)", min_value=0.5, max_value=5.0, value=1.0, step=0.5
+            )
+
+            r1, r2 = st.columns(2)
+            confidence_threshold = r1.number_input(
+                "Confidence threshold (0 = auto)",
+                min_value=0.0,
+                max_value=0.95,
+                value=0.0,
+                step=0.05,
+                help="0.00 = otomatis memilih threshold terbaik di validation set; atau isi manual mis. 0.55.",
+            )
+            use_multitf = r2.checkbox("Fitur multi-TF (D1/H4/H1)", value=True)
+
+            s1, s2, s3 = st.columns(3)
+            run_features = s1.checkbox("1. Hitung & simpan fitur", value=True)
+            run_training = s2.checkbox("2. Latih & simpan model", value=True)
+            run_backtest = s3.checkbox("3. Jalankan backtest", value=True)
+
+            submitted = st.form_submit_button(
+                "Mulai Training" if not running else "Training sedang berjalan…",
+                type="primary",
+                disabled=running,
+            )
+
+        if submitted:
+            try:
+                config = training_runner.TrainingConfig(
+                    instrument=selected_instrument,
+                    timeframe=selected_timeframe,
+                    feature_set_version=feature_set_version,
+                    model_version=model_version,
+                    model_type=model_type,
+                    use_multitf=use_multitf,
+                    confidence_threshold=float(confidence_threshold),
+                    target_atr_multiple=float(target_atr_multiple),
+                    stop_atr_multiple=float(stop_atr_multiple),
+                    time_horizon=int(time_horizon),
+                    run_features=run_features,
+                    run_training=run_training,
+                    run_backtest=run_backtest,
+                )
+                training_runner.start_training_job(config)
+                st.rerun()
+            except (ValueError, RuntimeError) as error:
+                st.error(str(error))
+
+    st.subheader("Status proses training")
+    if training_runner.is_job_running():
+        @st.fragment(run_every=3)
+        def _live_training_status() -> None:
+            _render_training_status()
+            if not training_runner.is_job_running():
+                st.rerun()
+
+        _live_training_status()
+    else:
+        _render_training_status()
+        if st.button("Refresh status"):
+            st.rerun()
+
+    st.divider()
+    st.subheader("Panduan CLI (PowerShell / Docker)")
+    st.markdown("#### 1. Siapkan lingkungan")
     st.markdown(
         "Jalankan perintah dari root proyek. Pastikan PostgreSQL hidup, `.env` menunjuk "
         "ke database yang benar, dan terminal MT5 terbuka. Ganti `XAUUSD` pada argumen "
@@ -655,11 +1048,11 @@ def main() -> None:
     elif page == "Model":
         show_models(instrument, timeframe)
     elif page == "Backtest":
-        show_backtests()
+        show_backtests(instrument, timeframe)
     elif page == "Risk & demo":
         show_risk_demo(instrument)
     elif page == "Panduan training":
-        show_training_guide()
+        show_training_guide(instrument_codes, instrument, timeframe)
     else:
         show_audit()
 

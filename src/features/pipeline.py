@@ -44,10 +44,11 @@ def align_completed_candles(
     higher["availability_time"] = higher["candle_time"] + pd.to_timedelta(
         TIMEFRAME_SECONDS[timeframe], unit="s"
     )
+    higher = higher.drop(columns=["candle_time"])
     rename = {
         column: f"{timeframe}_{column}"
         for column in higher.columns
-        if column not in ("candle_time", "availability_time")
+        if column != "availability_time"
     }
     higher = higher.rename(columns=rename)
     alignment = pd.merge_asof(
