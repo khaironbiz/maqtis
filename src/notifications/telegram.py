@@ -12,6 +12,7 @@ from src.backtest.engine import default_session_hours, is_in_session
 from src.config import settings
 from src.db import load_feature_frames
 from src.features.indicators import add_basic_features
+from src.features.pipeline import TIMEFRAME_SECONDS, build_multitimeframe_features
 from src.models.training import apply_confidence_threshold, predict_probabilities
 
 
@@ -107,6 +108,25 @@ def evaluate_latest_signal(
     model = payload["model"]
     features = payload["feature_columns"]
     missing = [col for col in features if col not in df.columns]
+    if missing:
+        needed_tfs: list[str] = []
+        for col in missing:
+            prefix = col.split("_", 1)[0].upper()
+            if prefix in TIMEFRAME_SECONDS and prefix != timeframe.upper() and prefix not in needed_tfs:
+                needed_tfs.append(prefix)
+
+        if needed_tfs:
+            aligned, _ = build_multitimeframe_features(
+                instrument,
+                timeframe,
+                [timeframe, *needed_tfs],
+            )
+            if not aligned.empty:
+                df = aligned
+        else:
+            df = add_basic_features(df)
+
+        missing = [col for col in features if col not in df.columns]
     if missing:
         raise ValueError(
             f"Kolom fitur tidak ditemukan di database ({len(missing)} kolom, mis. {missing[0]}). "

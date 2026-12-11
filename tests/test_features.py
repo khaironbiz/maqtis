@@ -1,7 +1,7 @@
 import pandas as pd
 
 from src.features.indicators import add_basic_features
-from src.features.pipeline import align_completed_candles, compute_quality_report
+from src.features.pipeline import _align_higher_timeframes, align_completed_candles, compute_quality_report
 
 
 def sample_candles():
@@ -67,3 +67,27 @@ def test_quality_report_detects_duplicates_invalid_rows_and_gaps():
     assert report["duplicate_count"] == 1
     assert report["invalid_ohlc_count"] == 1
     assert report["gap_count"] == 1
+
+
+def test_align_higher_timeframes_only_attaches_strictly_higher_timeframes():
+    m15 = pd.DataFrame({
+        "candle_time": pd.to_datetime(["2025-01-01T04:00:00Z", "2025-01-01T04:15:00Z"], utc=True),
+        "close": [10.0, 11.0],
+    })
+    h4 = pd.DataFrame({
+        "candle_time": pd.to_datetime(["2025-01-01T00:00:00Z", "2025-01-01T04:00:00Z"], utc=True),
+        "close": [100.0, 105.0],
+    })
+    d1 = pd.DataFrame({
+        "candle_time": pd.to_datetime(["2024-12-31T00:00:00Z"], utc=True),
+        "close": [999.0],
+    })
+    frames = {"M15": m15, "H4": h4, "D1": d1}
+
+    aligned_m15 = _align_higher_timeframes("M15", frames)
+    assert "H4_close" in aligned_m15.columns
+    assert "D1_close" in aligned_m15.columns
+
+    aligned_h4 = _align_higher_timeframes("H4", frames)
+    assert "D1_close" in aligned_h4.columns
+    assert "M15_close" not in aligned_h4.columns

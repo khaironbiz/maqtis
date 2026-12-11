@@ -14,6 +14,7 @@ from src.dashboard.formatting import (
     summarize_trades_by_direction,
 )
 from src.dashboard.live_feed import read_live_quote
+import importlib
 from src.dashboard import auto_trade_runner
 from src.dashboard import download_runner
 from src.dashboard import repository
@@ -26,6 +27,9 @@ from src.execution.auto_trader import (
 from src.execution.guard import PersistentKillSwitch
 from src.features.pipeline import compute_quality_report
 from src.notifications import telegram as telegram_notifier
+
+if not hasattr(telegram_notifier, "build_multitimeframe_features"):
+    importlib.reload(telegram_notifier)
 
 
 logging.basicConfig(level=logging.INFO)
@@ -1349,12 +1353,20 @@ def show_training_guide(
                     key="auto_adx_max",
                     help="Batas maksimal ADX untuk regime Sideway / Ranging (default ADX ≤ 25).",
                 )
+            is_auto_ranging = auto_strategy_label.startswith("Sideway")
+            is_auto_fx = bool(training_runner._backtest_engine.is_fx_pair(auto_inst))
+            if is_auto_ranging:
+                auto_rr_default = ["1:1", "1.2:1", "1.5:1", "2:1"]
+            elif is_auto_fx:
+                auto_rr_default = ["1.2:1", "1.5:1", "2:1", "2.5:1", "3:1"]
+            else:
+                auto_rr_default = ["1.5:1", "2:1", "3:1", "4:1"]
             auto_rr = st.multiselect(
                 "Rasio Risk-Reward (TP:SL ATR) yang diuji",
                 list(training_runner.VALID_RR_RATIOS),
-                default=["1.5:1", "2:1", "3:1", "4:1"],
-                key="auto_rr",
-                help="Untuk mode Sideway / Ranging, disarankan menyertakan rasio 1:1, 1.2:1, dan 1.5:1.",
+                default=auto_rr_default,
+                key=f"auto_rr_{'ranging' if is_auto_ranging else ('fx_trend' if is_auto_fx else 'trend')}",
+                help="Untuk pair FX (mis. GBPUSD), default menguji rasio 1.2:1–3:1; untuk Sideway/Ranging disarankan 1:1–2:1.",
             )
             as1, as2, as3 = st.columns([1.4, 1.0, 1.0])
             auto_session_mode = as1.selectbox(
@@ -1367,14 +1379,16 @@ def show_training_guide(
             auto_sess_start: int | None = None
             auto_sess_end: int | None = None
             if auto_session_mode.startswith("Aktif"):
+                default_custom_start = 19 if is_auto_ranging else 7
+                default_custom_end = 7 if is_auto_ranging else 19
                 auto_sess_start = int(
                     as2.number_input(
                         "Jam mulai (UTC)",
                         min_value=0,
                         max_value=23,
-                        value=7,
+                        value=default_custom_start,
                         step=1,
-                        key="auto_sess_start",
+                        key=f"auto_sess_start_{'ranging' if is_auto_ranging else 'trend'}",
                     )
                 )
                 auto_sess_end = int(
@@ -1382,9 +1396,9 @@ def show_training_guide(
                         "Jam selesai (UTC)",
                         min_value=0,
                         max_value=23,
-                        value=19,
+                        value=default_custom_end,
                         step=1,
-                        key="auto_sess_end",
+                        key=f"auto_sess_end_{'ranging' if is_auto_ranging else 'trend'}",
                     )
                 )
             auto_refresh_feat = st.checkbox(

@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import importlib
 import json
 from pathlib import Path
 import threading
@@ -74,6 +75,9 @@ def run_single_cycle(
 
     if not config.model_path or not Path(config.model_path).is_file():
         raise ValueError(f"File model tidak ditemukan: {config.model_path!r}")
+
+    if not hasattr(telegram_notifier, "build_multitimeframe_features"):
+        importlib.reload(telegram_notifier)
 
     signal = telegram_notifier.evaluate_latest_signal(
         instrument=config.instrument,

@@ -12,11 +12,12 @@ def add_triple_barrier_labels(
     stop_atr_multiple: float = 1.0,
     time_horizon: int = 16,
     atr_column: str = "atr_14",
+    entry_cost_price: float = 0.0,
 ) -> pd.DataFrame:
-    """Symmetric triple-barrier labeling aligned with backtest TP/SL rules.
+    """Symmetric triple-barrier labeling aligned with backtest TP/SL & friction rules.
 
-    - BUY: a long trade (TP = +target*ATR, SL = -stop*ATR) hits TP before SL within time_horizon.
-    - SELL: a short trade (TP = -target*ATR, SL = +stop*ATR) hits TP before SL within time_horizon.
+    - BUY: a long trade (entry + cost, TP = +target*ATR, SL = -stop*ATR) hits TP before SL within time_horizon.
+    - SELL: a short trade (entry - cost, TP = -target*ATR, SL = +stop*ATR) hits TP before SL within time_horizon.
     - FLAT: neither succeeds, or both long and short hit targets/stops conservatively on the same candle.
     """
     if df.empty:
@@ -42,10 +43,13 @@ def add_triple_barrier_labels(
             continue
 
         entry = float(close.iloc[i])
-        long_tp = entry + target_atr_multiple * atr_val
-        long_sl = entry - stop_atr_multiple * atr_val
-        short_tp = entry - target_atr_multiple * atr_val
-        short_sl = entry + stop_atr_multiple * atr_val
+        cost = max(0.0, float(entry_cost_price or 0.0))
+        long_entry = entry + cost
+        short_entry = entry - cost
+        long_tp = long_entry + target_atr_multiple * atr_val
+        long_sl = long_entry - stop_atr_multiple * atr_val
+        short_tp = short_entry - target_atr_multiple * atr_val
+        short_sl = short_entry + stop_atr_multiple * atr_val
 
         end = min(i + time_horizon + 1, len(out))
         long_outcome = None   # "WIN", "LOSS", "SAME_CANDLE"

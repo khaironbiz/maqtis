@@ -11,7 +11,7 @@ import threading
 import src.backtest.engine as _backtest_engine
 from src.models.naming import build_model_version, resolve_session_mode
 
-if not hasattr(_backtest_engine, "DEFAULT_RANGING_SESSION_HOURS"):
+if not hasattr(_backtest_engine, "DEFAULT_RANGING_SESSION_HOURS") or not hasattr(_backtest_engine, "is_fx_pair"):
     _backtest_engine = importlib.reload(_backtest_engine)
 
 DEFAULT_INTRADAY_SESSION_HOURS = _backtest_engine.DEFAULT_INTRADAY_SESSION_HOURS
@@ -23,7 +23,7 @@ default_session_hours = _backtest_engine.default_session_hours
 VALID_TIMEFRAMES = ("M1", "M5", "M15", "M30", "H1", "H4", "D1")
 VALID_MODEL_TYPES = ("lightgbm", "xgboost", "logistic")
 VALID_STRATEGY_MODES = ("trend", "ranging")
-VALID_RR_RATIOS = ("1:1", "1.2:1", "1.5:1", "2:1", "3:1", "4:1", "5:1")
+VALID_RR_RATIOS = ("1:1", "1.2:1", "1.5:1", "2:1", "2.5:1", "3:1", "4:1", "5:1")
 DEFAULT_MULTI_TIMEFRAMES = ("D1", "H4", "H1", "M15")
 INSTRUMENT_PATTERN = re.compile(r"^[A-Z0-9._-]{2,32}$")
 VERSION_PATTERN = re.compile(r"^[a-zA-Z0-9._-]{1,32}$")
@@ -111,7 +111,7 @@ def validate_training_config(config: TrainingConfig) -> TrainingConfig:
         )
         eff_use_session = True
     else:
-        sess_start, sess_end = default_session_hours(timeframe, strategy_mode)
+        sess_start, sess_end = default_session_hours(timeframe, strategy_mode, instrument=instrument)
         eff_use_session = sess_start is not None and sess_end is not None
 
     return TrainingConfig(
@@ -188,7 +188,7 @@ def build_training_commands(
                 "--session-start-hour", str(clean.session_start_hour),
                 "--session-end-hour", str(clean.session_end_hour),
             ])
-        elif clean.timeframe in SESSION_FILTERED_TIMEFRAMES:
+        elif default_session_hours(clean.timeframe, clean.strategy_mode, instrument=clean.instrument)[0] is not None:
             train_cmd.append("--no-session-filter")
         commands.append((
             "training",
@@ -212,7 +212,7 @@ def build_training_commands(
                 "--session-start-hour", str(clean.session_start_hour),
                 "--session-end-hour", str(clean.session_end_hour),
             ])
-        elif clean.timeframe in SESSION_FILTERED_TIMEFRAMES:
+        elif default_session_hours(clean.timeframe, clean.strategy_mode, instrument=clean.instrument)[0] is not None:
             bt_cmd.append("--no-session-filter")
         commands.append((
             "backtest",
@@ -448,7 +448,7 @@ def start_auto_optimize_job(
             "--session-start-hour", str(clean.session_start_hour),
             "--session-end-hour", str(clean.session_end_hour),
         ])
-    elif clean.timeframe in SESSION_FILTERED_TIMEFRAMES:
+    elif default_session_hours(clean.timeframe, clean.strategy_mode, instrument=clean.instrument)[0] is not None:
         opt_cmd.append("--no-session-filter")
     commands.append((
         "auto_optimize",

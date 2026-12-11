@@ -39,6 +39,7 @@ def prepare_phase3_frame(
     target_atr_multiple: float,
     stop_atr_multiple: float,
     time_horizon: int,
+    entry_cost_price: float = 0.0,
 ) -> pd.DataFrame:
     if df.empty:
         return df
@@ -49,6 +50,7 @@ def prepare_phase3_frame(
         target_atr_multiple=target_atr_multiple,
         stop_atr_multiple=stop_atr_multiple,
         time_horizon=time_horizon,
+        entry_cost_price=entry_cost_price,
     )
 
 
@@ -92,13 +94,16 @@ def run_phase3(
             DEFAULT_RANGING_SESSION_HOURS if mode == "ranging" else DEFAULT_INTRADAY_SESSION_HOURS
         )
     else:
-        eff_session_start, eff_session_end = default_session_hours(timeframe, mode)
+        eff_session_start, eff_session_end = default_session_hours(timeframe, mode, instrument=instrument)
 
+    specs = get_instrument_specs(instrument)
+    entry_cost_price = (float(specs["spread_points"]) / 2.0 + float(specs["slippage_points"])) * float(specs["point_size"])
     labeled = prepare_phase3_frame(
         frame,
         target_atr_multiple=target_atr_multiple,
         stop_atr_multiple=stop_atr_multiple,
         time_horizon=time_horizon,
+        entry_cost_price=entry_cost_price,
     )
 
     artifact_path = Path("artifacts") / f"{instrument}_{timeframe}_{model_version}.joblib"

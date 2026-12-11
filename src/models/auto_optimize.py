@@ -2,6 +2,7 @@ import argparse
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import json
+import math
 from pathlib import Path
 
 import joblib
@@ -13,6 +14,7 @@ from src.backtest.engine import (
     DEFAULT_RANGING_SESSION_HOURS,
     default_session_hours,
     filter_frame_by_session,
+    is_fx_pair,
     run_backtest,
 )
 from src.backtest.phase4 import get_instrument_specs, rule_baseline
@@ -28,6 +30,7 @@ from src.labeling.triple_barrier import add_triple_barrier_labels, chronological
 from src.models.naming import build_model_version
 from src.models.ranging import (
     DEFAULT_RANGING_ADX_MAX,
+    DEFAULT_RANGING_RR_RATIOS,
     VALID_STRATEGY_MODES,
     apply_ranging_regime_filter,
     ensure_ranging_features,
@@ -38,6 +41,8 @@ from src.models.ranging import (
 from src.models.training import (
     apply_confidence_threshold,
     build_classifier,
+    compute_recency_sample_weight,
+    filter_lookback_window,
     predict_probabilities,
     select_feature_columns,
     train_chronological_baseline,
@@ -45,8 +50,24 @@ from src.models.training import (
 
 
 DEFAULT_RR_RATIOS = ("1.5:1", "2:1", "3:1", "4:1")
+DEFAULT_FX_RR_RATIOS = ("1.2:1", "1.5:1", "2:1", "2.5:1", "3:1")
 DEFAULT_MODEL_TYPES = ("lightgbm", "xgboost")
-DEFAULT_THRESHOLDS = (0.45, 0.50, 0.55, 0.60)
+DEFAULT_THRESHOLDS = (0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75)
+DEFAULT_MAX_LOOKBACK_YEARS = 0.0
+DEFAULT_RECENCY_HALF_LIFE_YEARS = 3.0
+DEFAULT_MIN_WF_TRADES = 50
+
+
+def default_rr_ratios_for_instrument(
+    instrument: str | None,
+    strategy_mode: str = "trend",
+) -> tuple[str, ...]:
+    mode = normalize_strategy_mode(strategy_mode)
+    if mode == "ranging":
+        return DEFAULT_RANGING_RR_RATIOS
+    if is_fx_pair(instrument):
+        return DEFAULT_FX_RR_RATIOS
+    return DEFAULT_RR_RATIOS
 
 
 def parse_rr_ratios(ratios: list[str] | tuple[str, ...]) -> list[tuple[float, float]]:
@@ -138,15 +159,40 @@ def walk_forward_folds(
     return folds
 
 
-def score_walk_forward(metrics: dict) -> float:
-    """Composite walk-forward objective favoring expectancy & PF while penalizing drawdown."""
+def score_walk_forward(
+    metrics: dict,
+    *,
+    min_trades: int = DEFAULT_MIN_WF_TRADES,
+    fold_pnls: list[float] | None = None,
+    fold_trades: list[int] | None = None,
+) -> float:
+    """Composite walk-forward objective using z-score profit efficiency and fold consistency."""
     trades = int(metrics.get("trade_count", 0))
-    if trades < 10:
+    eff_min_trades = max(int(min_trades), 80) if fold_trades is not None else int(min_trades)
+    if trades < eff_min_trades:
         return -1e6
+    if fold_trades is not None and len(fold_trades) >= 2:
+        active_folds = sum(1 for t in fold_trades if int(t) >= 15)
+        if active_folds < max(2, len(fold_trades) - 1):
+            return -1e6
     pf = float(metrics.get("profit_factor", 0.0))
     expectancy = float(metrics.get("expectancy", 0.0))
     dd = float(metrics.get("max_drawdown_pct", 100.0))
-    return (pf - 1.0) * 100.0 + expectancy * 2.0 - dd * 0.5
+    # Normalized profit efficiency (pf - 1) / (pf + 1) in [-1, 1] scaled by sqrt(trades)
+    # acts as a statistical z-score of edge, preventing low-trade high-R:R outliers from
+    # dominating robust 150-300+ trade candidates.
+    efficiency = (pf - 1.0) / (pf + 1.0) if (pf + 1.0) > 0 else -1.0
+    z_edge = efficiency * math.sqrt(trades) * 15.0
+    shrinkage = trades / (trades + 100.0)
+    exp_term = expectancy * 2.0 * shrinkage
+    base_score = z_edge + exp_term
+    if base_score <= 0:
+        return base_score - dd * 2.0
+    consistency = 1.0
+    if fold_pnls is not None and len(fold_pnls) > 0:
+        pos_ratio = sum(1 for p in fold_pnls if float(p) > 0.0) / len(fold_pnls)
+        consistency = 0.5 + 0.5 * pos_ratio
+    return base_score * consistency - dd * 3.0
 
 
 def evaluate_candidate_walk_forward(
@@ -165,13 +211,24 @@ def evaluate_candidate_walk_forward(
     session_end_hour: int | None = None,
     strategy_mode: str = "trend",
     ranging_adx_max: float = DEFAULT_RANGING_ADX_MAX,
+    compact_htf: bool = True,
+    include_time_features: bool = True,
+    max_cost_to_stop_ratio: float | None = None,
+    recency_half_life_years: float | None = DEFAULT_RECENCY_HALF_LIFE_YEARS,
 ) -> CandidateResult:
     mode = normalize_strategy_mode(strategy_mode)
     clean = labeled_df.dropna(subset=["label"]).copy()
     if mode == "ranging":
         clean = ensure_ranging_features(clean)
-    features = select_feature_columns(clean, use_multitf=use_multitf, strategy_mode=mode)
-    folds = walk_forward_folds(clean, n_folds=n_folds, embargo_rows=embargo_rows)
+    features = select_feature_columns(
+        clean,
+        use_multitf=use_multitf,
+        strategy_mode=mode,
+        compact_htf=compact_htf,
+        include_time_features=include_time_features,
+    )
+    eff_embargo = max(int(embargo_rows), int(time_horizon))
+    folds = walk_forward_folds(clean, n_folds=n_folds, embargo_rows=eff_embargo)
     if not folds or not features:
         return CandidateResult(
             model_type=model_type,
@@ -202,7 +259,17 @@ def evaluate_candidate_walk_forward(
         if fit_fold["label"].nunique() < 2:
             continue
         clf = build_classifier(model_type)
-        clf.fit(fit_fold[features], fit_fold["label"])
+        fit_kwargs = {}
+        if recency_half_life_years is not None and float(recency_half_life_years) > 0:
+            normalized_type = model_type.strip().lower()
+            sw = compute_recency_sample_weight(
+                fit_fold["label"],
+                timestamps=fit_fold["candle_time"] if "candle_time" in fit_fold.columns else None,
+                recency_half_life_years=recency_half_life_years,
+                use_balanced=(normalized_type == "xgboost"),
+            )
+            fit_kwargs["model__sample_weight"] = sw
+        clf.fit(fit_fold[features], fit_fold["label"], **fit_kwargs)
         probs = predict_probabilities(clf, val_fold, features)
         fold_predictions.append((val_fold, probs))
 
@@ -214,6 +281,8 @@ def evaluate_candidate_walk_forward(
         gross_profit = 0.0
         gross_loss = 0.0
         max_dd = 0.0
+        fold_pnls: list[float] = []
+        fold_trades: list[int] = []
 
         for val_fold, probs in fold_predictions:
             directions = apply_confidence_threshold(probs, threshold)
@@ -235,11 +304,16 @@ def evaluate_candidate_walk_forward(
                 time_horizon=time_horizon,
                 session_start_hour=session_start_hour,
                 session_end_hour=session_end_hour,
+                max_cost_to_stop_ratio=max_cost_to_stop_ratio,
             )
             m = res["metrics"]
-            total_trades += int(m["trade_count"])
+            f_trades = int(m["trade_count"])
+            f_pnl = float(m["net_pnl"])
+            total_trades += f_trades
             total_wins += int(m["wins"])
-            total_net_pnl += float(m["net_pnl"])
+            total_net_pnl += f_pnl
+            fold_trades.append(f_trades)
+            fold_pnls.append(f_pnl)
             max_dd = max(max_dd, float(m["max_drawdown_pct"]))
             for t in res["trades"]:
                 pnl = float(t["net_pnl"])
@@ -259,7 +333,11 @@ def evaluate_candidate_walk_forward(
             "max_drawdown_pct": max_dd,
             "expectancy": expectancy,
         }
-        score = score_walk_forward(agg_metrics)
+        score = score_walk_forward(
+            agg_metrics,
+            fold_pnls=fold_pnls,
+            fold_trades=fold_trades,
+        )
         cand = CandidateResult(
             model_type=model_type,
             target_atr_multiple=target_atr_multiple,
@@ -358,14 +436,20 @@ def run_auto_optimize(
     feature_set_version: str = "v1-basic-multitf",
     time_horizon: int = 16,
     use_multitf: bool = True,
+    compact_htf: bool = True,
+    include_time_features: bool = True,
+    max_cost_to_stop_ratio: float | None = None,
     store: bool = True,
-    candidate_grid: tuple[dict, ...] = DEFAULT_CANDIDATE_GRID,
+    candidate_grid: tuple[dict, ...] | None = None,
     session_start_hour: int | None = None,
     session_end_hour: int | None = None,
     use_session_filter: bool | None = None,
     session_mode: str | None = None,
     strategy_mode: str = "trend",
     ranging_adx_max: float = DEFAULT_RANGING_ADX_MAX,
+    max_lookback_years: float | None = DEFAULT_MAX_LOOKBACK_YEARS,
+    recency_half_life_years: float | None = DEFAULT_RECENCY_HALF_LIFE_YEARS,
+    use_friction_labels: bool = True,
 ) -> dict:
     mode = normalize_strategy_mode(strategy_mode)
     frame = load_feature_frames(instrument, timeframe, feature_set_version)
@@ -375,6 +459,7 @@ def run_auto_optimize(
         frame = add_basic_features(frame)
     if mode == "ranging":
         frame = ensure_ranging_features(frame)
+    frame = filter_lookback_window(frame, max_lookback_years=max_lookback_years)
 
     if use_session_filter is False:
         eff_session_start, eff_session_end = None, None
@@ -385,13 +470,19 @@ def run_auto_optimize(
             DEFAULT_RANGING_SESSION_HOURS if mode == "ranging" else DEFAULT_INTRADAY_SESSION_HOURS
         )
     else:
-        eff_session_start, eff_session_end = default_session_hours(timeframe, mode)
+        eff_session_start, eff_session_end = default_session_hours(timeframe, mode, instrument=instrument)
 
+    eff_grid = candidate_grid or build_candidate_grid(default_rr_ratios_for_instrument(instrument, mode))
     specs = get_instrument_specs(instrument)
+    entry_cost_price = (
+        (float(specs["spread_points"]) / 2.0 + float(specs["slippage_points"])) * float(specs["point_size"])
+        if use_friction_labels
+        else 0.0
+    )
     candidates: list[CandidateResult] = []
     labeled_cache: dict[tuple[float, float], pd.DataFrame] = {}
 
-    for spec in candidate_grid:
+    for spec in eff_grid:
         target_m = float(spec["target_atr_multiple"])
         stop_m = float(spec["stop_atr_multiple"])
         key = (target_m, stop_m)
@@ -401,6 +492,7 @@ def run_auto_optimize(
                 target_atr_multiple=target_m,
                 stop_atr_multiple=stop_m,
                 time_horizon=time_horizon,
+                entry_cost_price=entry_cost_price,
             )
         cand = evaluate_candidate_walk_forward(
             labeled_cache[key],
@@ -409,11 +501,15 @@ def run_auto_optimize(
             stop_atr_multiple=stop_m,
             time_horizon=time_horizon,
             use_multitf=use_multitf,
+            compact_htf=compact_htf,
+            include_time_features=include_time_features,
+            max_cost_to_stop_ratio=max_cost_to_stop_ratio,
             specs=specs,
             session_start_hour=eff_session_start,
             session_end_hour=eff_session_end,
             strategy_mode=mode,
             ranging_adx_max=ranging_adx_max,
+            recency_half_life_years=recency_half_life_years,
         )
         candidates.append(cand)
 
@@ -439,6 +535,9 @@ def run_auto_optimize(
         artifact_path=artifact_path,
         model_type=winner.model_type,
         use_multitf=use_multitf,
+        compact_htf=compact_htf,
+        include_time_features=include_time_features,
+        max_cost_to_stop_ratio=max_cost_to_stop_ratio,
         confidence_threshold=winner.best_threshold,
         instrument_specs=specs,
         target_atr_multiple=winner.target_atr_multiple,
@@ -448,13 +547,16 @@ def run_auto_optimize(
         session_end_hour=eff_session_end,
         strategy_mode=mode,
         ranging_adx_max=ranging_adx_max,
+        recency_half_life_years=recency_half_life_years,
+        refit_on_train_val=True,
     )
 
     # Evaluate Challenger strictly out-of-sample on final 20% Test split
     payload = joblib.load(artifact_path)
     model = payload["model"]
     features = payload["feature_columns"]
-    splits = chronological_split(winner_labeled.dropna(subset=["label"]), embargo_rows=16)
+    eff_embargo = max(16, int(time_horizon))
+    splits = chronological_split(winner_labeled.dropna(subset=["label"]), embargo_rows=eff_embargo)
     test = splits["test"].copy()
     test_clean = test.dropna(subset=features, how="all").copy()
     probs = predict_probabilities(model, test_clean, features)
@@ -475,6 +577,7 @@ def run_auto_optimize(
         time_horizon=time_horizon,
         session_start_hour=eff_session_start,
         session_end_hour=eff_session_end,
+        max_cost_to_stop_ratio=max_cost_to_stop_ratio,
     )
     rule_signals = (
         ranging_rule_baseline(test, adx_max=ranging_adx_max)
@@ -493,6 +596,7 @@ def run_auto_optimize(
         time_horizon=time_horizon,
         session_start_hour=eff_session_start,
         session_end_hour=eff_session_end,
+        max_cost_to_stop_ratio=max_cost_to_stop_ratio,
     )
 
     existing_reports = get_backtest_reports(instrument, timeframe)
@@ -528,6 +632,7 @@ def run_auto_optimize(
             "confidence_threshold": winner.best_threshold,
             "session_start_hour": eff_session_start,
             "session_end_hour": eff_session_end,
+            "max_cost_to_stop_ratio": max_cost_to_stop_ratio,
             "intrabar_rule": "If stop and target are both touched, stop is filled first",
         },
         "model_backtest": model_bt,
@@ -539,6 +644,7 @@ def run_auto_optimize(
     stored_model_id = None
     stored_report_id = None
     if store:
+        mode_prefix = "rng" if mode == "ranging" else "auto"
         stored_model_id = persist_model_run(
             instrument_code=instrument,
             timeframe=timeframe,
@@ -620,10 +726,31 @@ def main():
     parser.add_argument(
         "--rr-ratios",
         nargs="+",
-        default=list(DEFAULT_RR_RATIOS),
-        help="Risk-reward TP:SL ATR ratios to evaluate, e.g. 1.5:1 2:1 3:1 4:1",
+        default=None,
+        help="Risk-reward TP:SL ATR ratios to evaluate, e.g. 1.2:1 1.5:1 2:1 3:1",
     )
     parser.add_argument("--use-multitf", action="store_true")
+    parser.add_argument("--full-htf", action="store_true", help="Use all HTF features instead of compact HTF regime features")
+    parser.add_argument("--no-time-features", action="store_true", help="Exclude hour_sin/hour_cos to reduce time-of-day overfitting")
+    parser.add_argument(
+        "--max-cost-to-stop-ratio",
+        type=float,
+        default=0.0,
+        help="Skip entries where (spread+slippage)/SL_distance exceeds this ratio (e.g. 0.025 = 2.5%%; 0 = disabled)",
+    )
+    parser.add_argument(
+        "--max-lookback-years",
+        type=float,
+        default=DEFAULT_MAX_LOOKBACK_YEARS,
+        help="Limit historical training window to N recent years (0 = all history)",
+    )
+    parser.add_argument(
+        "--recency-half-life-years",
+        type=float,
+        default=DEFAULT_RECENCY_HALF_LIFE_YEARS,
+        help="Exponential recency decay half-life in years (0 = uniform weights)",
+    )
+    parser.add_argument("--no-friction-labels", action="store_true", help="Disable spread/slippage cost shift in triple-barrier labeling")
     parser.add_argument("--session-start-hour", type=int, default=None, help="UTC start hour (inclusive) for session filter")
     parser.add_argument("--session-end-hour", type=int, default=None, help="UTC end hour (exclusive) for session filter")
     parser.add_argument("--no-session-filter", action="store_true", help="Disable default session filter for M15/M30")
@@ -639,13 +766,17 @@ def main():
     parser.add_argument("--report", help="Optional path for summary JSON")
     args = parser.parse_args()
 
-    grid = build_candidate_grid(args.rr_ratios)
+    rr_list = args.rr_ratios if args.rr_ratios else default_rr_ratios_for_instrument(args.instrument, args.strategy_mode)
+    grid = build_candidate_grid(rr_list)
     summary = run_auto_optimize(
         instrument=args.instrument,
         timeframe=args.timeframe,
         feature_set_version=args.feature_set_version,
         time_horizon=args.time_horizon,
         use_multitf=args.use_multitf,
+        compact_htf=(not args.full_htf),
+        include_time_features=(not args.no_time_features),
+        max_cost_to_stop_ratio=(args.max_cost_to_stop_ratio if args.max_cost_to_stop_ratio > 0 else None),
         store=args.store,
         candidate_grid=grid,
         session_start_hour=args.session_start_hour,
@@ -654,6 +785,9 @@ def main():
         session_mode=args.session_mode,
         strategy_mode=args.strategy_mode,
         ranging_adx_max=args.ranging_adx_max,
+        max_lookback_years=(args.max_lookback_years if args.max_lookback_years > 0 else None),
+        recency_half_life_years=(args.recency_half_life_years if args.recency_half_life_years > 0 else None),
+        use_friction_labels=(not args.no_friction_labels),
     )
     text = json.dumps(summary, indent=2, default=str)
     print(text)

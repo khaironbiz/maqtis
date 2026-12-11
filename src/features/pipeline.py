@@ -106,11 +106,31 @@ def compute_quality_report(df: pd.DataFrame, timeframe: str) -> dict:
     }
 
 
-def build_multitimeframe_features(
-    instrument_code: str,
+def _align_higher_timeframes(
     base_timeframe: str,
+    frames: dict[str, pd.DataFrame],
+) -> pd.DataFrame:
+    base = frames.get(base_timeframe)
+    if base is None:
+        raise ValueError(f"Base timeframe {base_timeframe} is not available")
+    base_seconds = TIMEFRAME_SECONDS.get(base_timeframe)
+    if base_seconds is None:
+        raise ValueError(f"Unsupported timeframe: {base_timeframe}")
+
+    aligned = base
+    for timeframe, frame in frames.items():
+        if timeframe == base_timeframe or frame.empty:
+            continue
+        tf_seconds = TIMEFRAME_SECONDS.get(timeframe)
+        if tf_seconds is not None and tf_seconds > base_seconds:
+            aligned = align_completed_candles(aligned, frame, timeframe)
+    return aligned
+
+
+def _load_and_build_frames(
+    instrument_code: str,
     timeframes: Iterable[str],
-) -> tuple[pd.DataFrame, dict]:
+) -> tuple[dict[str, pd.DataFrame], dict]:
     frames = {}
     reports = {}
     for timeframe in timeframes:
@@ -120,15 +140,16 @@ def build_multitimeframe_features(
             raw = raw.dropna(subset=["candle_time", "open", "high", "low", "close"])
             raw = raw.sort_values("candle_time").drop_duplicates("candle_time", keep="last")
         frames[timeframe] = build_feature_frame(raw)
+    return frames, reports
 
-    base = frames.get(base_timeframe)
-    if base is None:
-        raise ValueError(f"Base timeframe {base_timeframe} is not available")
 
-    aligned = base
-    for timeframe, frame in frames.items():
-        if timeframe != base_timeframe:
-            aligned = align_completed_candles(aligned, frame, timeframe)
+def build_multitimeframe_features(
+    instrument_code: str,
+    base_timeframe: str,
+    timeframes: Iterable[str],
+) -> tuple[pd.DataFrame, dict]:
+    frames, reports = _load_and_build_frames(instrument_code, timeframes)
+    aligned = _align_higher_timeframes(base_timeframe, frames)
     return aligned, reports
 
 
@@ -140,9 +161,8 @@ def run_phase2(
     store: bool,
 ) -> dict:
     timeframes = list(dict.fromkeys(timeframes))
-    aligned, reports = build_multitimeframe_features(
-        instrument_code, base_timeframe, timeframes
-    )
+    frames, reports = _load_and_build_frames(instrument_code, timeframes)
+    aligned = _align_higher_timeframes(base_timeframe, frames)
     stored = 0
     if store:
         stored = upsert_features(
@@ -151,11 +171,11 @@ def run_phase2(
         for timeframe in timeframes:
             if timeframe == base_timeframe:
                 continue
-            own = load_candles(instrument_code, timeframe)
-            if not own.empty:
-                own = build_feature_frame(own)
+            own = frames.get(timeframe)
+            if own is not None and not own.empty:
+                tf_aligned = _align_higher_timeframes(timeframe, frames)
                 stored += upsert_features(
-                    own, instrument_code, timeframe, feature_set_version
+                    tf_aligned, instrument_code, timeframe, feature_set_version
                 )
 
     return {

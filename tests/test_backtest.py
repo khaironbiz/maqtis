@@ -75,6 +75,10 @@ def test_default_session_hours_applies_to_m15_and_m30():
     assert default_session_hours("H1") == (None, None)
     assert default_session_hours("H4") == (None, None)
     assert default_session_hours("D1") == (None, None)
+    # Major FX pairs enable London+NY session filter on H1/H4
+    assert default_session_hours("H1", instrument="GBPUSD") == (7, 19)
+    assert default_session_hours("H4", instrument="GBPUSD") == (7, 19)
+    assert default_session_hours("H1", instrument="XAUUSD") == (None, None)
 
 
 def test_run_backtest_respects_session_filter():

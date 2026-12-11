@@ -4,19 +4,32 @@ import pandas as pd
 
 
 SESSION_FILTERED_TIMEFRAMES = ("M15", "M30")
+FX_SESSION_FILTERED_TIMEFRAMES = ("M15", "M30", "H1", "H4")
 DEFAULT_INTRADAY_SESSION_HOURS = (7, 19)  # 07:00 - 18:59 UTC (London + New York)
 DEFAULT_RANGING_SESSION_HOURS = (19, 7)  # 19:00 - 06:59 UTC (Post-NY + Asia)
+
+
+def is_fx_pair(instrument: str | None) -> bool:
+    code = (instrument or "").strip().upper()
+    if len(code) != 6 or not code.isalpha():
+        return False
+    return not code.startswith(("XAU", "XAG", "XPT", "XPD"))
 
 
 def default_session_hours(
     timeframe: str | None,
     strategy_mode: str = "trend",
+    instrument: str | None = None,
 ) -> tuple[int | None, int | None]:
     tf = (timeframe or "").strip().upper()
+    mode = (strategy_mode or "trend").strip().lower()
+    is_ranging = mode in ("ranging", "sideway", "sideways", "range", "mean_reversion", "mean-reversion")
     if tf in SESSION_FILTERED_TIMEFRAMES:
-        mode = (strategy_mode or "trend").strip().lower()
-        if mode in ("ranging", "sideway", "sideways", "range", "mean_reversion", "mean-reversion"):
+        if is_ranging:
             return DEFAULT_RANGING_SESSION_HOURS
+        return DEFAULT_INTRADAY_SESSION_HOURS
+    if is_fx_pair(instrument) and tf in FX_SESSION_FILTERED_TIMEFRAMES:
+        # Major FX pairs (e.g. GBPUSD) perform better during liquid London+NY hours on H1/H4.
         return DEFAULT_INTRADAY_SESSION_HOURS
     return (None, None)
 
@@ -142,6 +155,7 @@ def run_backtest(
     stop_atr_multiple: float = 1.0,
     session_start_hour: int | None = None,
     session_end_hour: int | None = None,
+    max_cost_to_stop_ratio: float | None = None,
 ) -> dict:
     if df.empty:
         return {"metrics": calculate_metrics([], initial_equity, 0), "trades": []}
@@ -173,6 +187,12 @@ def run_backtest(
 
         spread_cost = spread_points * point_size
         slippage_cost = slippage_points * point_size
+        if max_cost_to_stop_ratio is not None and float(max_cost_to_stop_ratio) > 0:
+            stop_distance = stop_atr_multiple * atr
+            friction_price = abs(spread_cost + slippage_cost)
+            if stop_distance <= 0 or (friction_price / stop_distance) > float(max_cost_to_stop_ratio):
+                i += 1
+                continue
         # Enter at the open of candle i+1 (the first price available after candle i closes)
         base_entry = float(entry_row["open"])
         if direction == "BUY":

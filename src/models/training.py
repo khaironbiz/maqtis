@@ -61,7 +61,67 @@ DEFAULT_FEATURE_COLUMNS = [
 ]
 
 HIGHER_TIMEFRAME_PREFIXES = ("D1_", "H4_", "H1_")
+# Compact higher-TF context features to prevent D1/H4 slow features from dominating base-TF trees.
+COMPACT_HTF_FEATURE_COLUMNS = (
+    "adx_14",
+    "ema_spread_atr",
+    "rsi_14",
+    "atr_pct",
+    "range_compression",
+    "close_vs_ema50_atr",
+)
 SUPPORTED_MODEL_TYPES = ("logistic", "lightgbm", "xgboost")
+
+
+def filter_lookback_window(
+    df: pd.DataFrame,
+    max_lookback_years: float | None = None,
+    *,
+    min_rows: int = 200,
+) -> pd.DataFrame:
+    """Trim ancient history beyond max_lookback_years from the latest candle to limit regime drift."""
+    if df.empty or max_lookback_years is None or float(max_lookback_years) <= 0:
+        return df
+    if "candle_time" not in df.columns:
+        return df
+    times = pd.to_datetime(df["candle_time"], utc=True, errors="coerce")
+    latest = times.max()
+    if pd.isna(latest):
+        return df
+    cutoff = latest - pd.Timedelta(days=int(round(float(max_lookback_years) * 365.25)))
+    recent = df.loc[times >= cutoff].copy()
+    if len(recent) < min_rows:
+        return df
+    return recent
+
+
+def compute_recency_sample_weight(
+    y,
+    *,
+    timestamps=None,
+    recency_half_life_years: float | None = None,
+    use_balanced: bool = True,
+) -> np.ndarray:
+    """Combine optional class-balancing with exponential recency decay so newer regimes weigh more."""
+    n = len(y)
+    if n == 0:
+        return np.array([], dtype=float)
+    weights = (
+        compute_sample_weight(class_weight="balanced", y=y).astype(float)
+        if use_balanced
+        else np.ones(n, dtype=float)
+    )
+    if timestamps is not None and recency_half_life_years is not None and float(recency_half_life_years) > 0:
+        ts = pd.to_datetime(timestamps, utc=True, errors="coerce")
+        latest = ts.max()
+        if pd.notna(latest):
+            age_years = ((latest - ts).dt.total_seconds() / (365.25 * 86400.0)).clip(lower=0.0).fillna(0.0)
+            decay = np.power(0.5, age_years.to_numpy(dtype=float) / float(recency_half_life_years))
+            weights = weights * decay
+    mean_w = float(np.mean(weights)) if len(weights) else 1.0
+    if mean_w > 0:
+        weights = weights / mean_w
+    return weights
 
 
 class StringLabelXGBClassifier(BaseEstimator, ClassifierMixin):
@@ -70,13 +130,14 @@ class StringLabelXGBClassifier(BaseEstimator, ClassifierMixin):
     def __init__(self, **xgb_params):
         self.xgb_params = xgb_params
 
-    def fit(self, X, y):
+    def fit(self, X, y, sample_weight=None):
         from xgboost import XGBClassifier
 
         self._encoder = LabelEncoder()
         y_encoded = self._encoder.fit_transform(y)
         self.classes_ = self._encoder.classes_
-        sample_weight = compute_sample_weight(class_weight="balanced", y=y_encoded)
+        if sample_weight is None:
+            sample_weight = compute_sample_weight(class_weight="balanced", y=y_encoded)
         self._clf = XGBClassifier(**self.xgb_params)
         self._clf.fit(X, y_encoded, sample_weight=sample_weight)
         return self
@@ -94,6 +155,8 @@ def select_feature_columns(
     *,
     use_multitf: bool = False,
     strategy_mode: str = "trend",
+    compact_htf: bool = True,
+    include_time_features: bool = True,
 ) -> list[str]:
     mode = normalize_strategy_mode(strategy_mode)
     # Prefer ranging/mean-reversion features when strategy_mode == "ranging".
@@ -103,14 +166,20 @@ def select_feature_columns(
         pool = STATIONARY_FEATURE_COLUMNS
     else:
         pool = DEFAULT_FEATURE_COLUMNS
-    base_cols = [column for column in pool if column in df.columns]
+    base_cols = [
+        column
+        for column in pool
+        if column in df.columns and (include_time_features or column not in ("hour_sin", "hour_cos"))
+    ]
     if not use_multitf:
         return base_cols
+    htf_pool = COMPACT_HTF_FEATURE_COLUMNS if compact_htf else pool
     multitf_cols = [
         f"{prefix}{column}"
         for prefix in HIGHER_TIMEFRAME_PREFIXES
-        for column in pool
+        for column in htf_pool
         if f"{prefix}{column}" in df.columns
+        and (include_time_features or column not in ("hour_sin", "hour_cos"))
     ]
     return base_cols + multitf_cols
 
@@ -132,14 +201,17 @@ def build_classifier(model_type: str = "logistic"):
         return Pipeline([
             ("imputer", SimpleImputer(strategy="median")),
             ("model", LGBMClassifier(
-                n_estimators=300,
-                learning_rate=0.05,
-                num_leaves=31,
+                n_estimators=250,
+                learning_rate=0.03,
+                num_leaves=15,
+                max_depth=4,
                 subsample_for_bin=50000,
-                colsample_bytree=0.8,
-                subsample=0.8,
+                colsample_bytree=0.7,
+                subsample=0.75,
                 subsample_freq=1,
-                min_child_samples=40,
+                min_child_samples=60,
+                reg_alpha=1.0,
+                reg_lambda=5.0,
                 class_weight="balanced",
                 random_state=42,
                 n_jobs=-1,
@@ -150,12 +222,15 @@ def build_classifier(model_type: str = "logistic"):
         return Pipeline([
             ("imputer", SimpleImputer(strategy="median")),
             ("model", StringLabelXGBClassifier(
-                n_estimators=300,
-                learning_rate=0.05,
-                max_depth=5,
-                subsample=0.8,
-                colsample_bytree=0.8,
-                min_child_weight=10,
+                n_estimators=250,
+                learning_rate=0.03,
+                max_depth=4,
+                subsample=0.75,
+                colsample_bytree=0.7,
+                min_child_weight=20,
+                reg_alpha=1.0,
+                reg_lambda=5.0,
+                gamma=0.1,
                 eval_metric="mlogloss",
                 random_state=42,
                 n_jobs=-1,
@@ -199,7 +274,7 @@ def tune_confidence_threshold(
     validation_df: pd.DataFrame,
     probabilities: pd.DataFrame,
     *,
-    candidates: tuple[float, ...] = (0.45, 0.50, 0.55, 0.60, 0.65, 0.70),
+    candidates: tuple[float, ...] = (0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75),
     min_trades: int = 15,
     point_size: float = 0.01,
     contract_size: float = 100.0,
@@ -278,6 +353,7 @@ def train_chronological_baseline(
     artifact_path: str | Path | None = None,
     model_type: str = "logistic",
     use_multitf: bool = False,
+    compact_htf: bool = True,
     confidence_threshold: float | None = None,
     instrument_specs: dict | None = None,
     target_atr_multiple: float = 2.0,
@@ -287,25 +363,34 @@ def train_chronological_baseline(
     session_end_hour: int | None = None,
     strategy_mode: str = "trend",
     ranging_adx_max: float = DEFAULT_RANGING_ADX_MAX,
+    max_lookback_years: float | None = None,
+    recency_half_life_years: float | None = None,
+    refit_on_train_val: bool = False,
+    include_time_features: bool = True,
+    max_cost_to_stop_ratio: float | None = None,
 ) -> dict:
     if df.empty:
         raise ValueError("Cannot train on an empty dataframe")
 
     mode = normalize_strategy_mode(strategy_mode)
     work_df = ensure_ranging_features(df) if mode == "ranging" else df
+    work_df = filter_lookback_window(work_df, max_lookback_years=max_lookback_years)
 
     features = feature_columns or select_feature_columns(
         work_df,
         use_multitf=use_multitf,
         strategy_mode=mode,
+        compact_htf=compact_htf,
+        include_time_features=include_time_features,
     )
     if not features:
         raise ValueError("No model feature columns are available")
     if "label" not in work_df.columns:
         raise ValueError("Labeled dataframe is required")
 
+    eff_embargo = max(16, int(time_horizon))
     labeled = work_df.dropna(subset=["label"]).copy()
-    splits = chronological_split(labeled)
+    splits = chronological_split(labeled, embargo_rows=eff_embargo)
     train = splits["train"]
     validation = splits["validation"]
     test = splits["test"]
@@ -315,7 +400,14 @@ def train_chronological_baseline(
     if train["label"].nunique() < 2:
         raise ValueError("Training split needs at least two label classes")
 
-    train_fit = train
+    if refit_on_train_val and (confidence_threshold is not None and confidence_threshold > 0):
+        ordered = labeled.sort_values("candle_time").reset_index(drop=True)
+        pre_test_end = int(len(ordered) * 0.80)
+        train_fit = ordered.iloc[: max(0, pre_test_end - eff_embargo)].copy()
+        if train_fit.empty or train_fit["label"].nunique() < 2:
+            train_fit = train
+    else:
+        train_fit = train
     if session_start_hour is not None and session_end_hour is not None:
         from src.backtest.engine import filter_frame_by_session
 
@@ -330,7 +422,19 @@ def train_chronological_baseline(
             train_fit = ranging_train
 
     model = build_classifier(model_type)
-    model.fit(train_fit[features], train_fit["label"])
+    fit_kwargs = {}
+    if recency_half_life_years is not None and float(recency_half_life_years) > 0:
+        # For LightGBM & LogisticRegression, class_weight="balanced" is already set on the estimator;
+        # for XGBoost (which has no class_weight param), compute_recency_sample_weight applies balancing too.
+        normalized_type = model_type.strip().lower()
+        sw = compute_recency_sample_weight(
+            train_fit["label"],
+            timestamps=train_fit["candle_time"] if "candle_time" in train_fit.columns else None,
+            recency_half_life_years=recency_half_life_years,
+            use_balanced=(normalized_type == "xgboost"),
+        )
+        fit_kwargs["model__sample_weight"] = sw
+    model.fit(train_fit[features], train_fit["label"], **fit_kwargs)
 
     def evaluate(split):
         predictions = model.predict(split[features])
@@ -393,6 +497,9 @@ def train_chronological_baseline(
             "strategy_mode": mode,
             "ranging_adx_max": float(ranging_adx_max),
             "use_multitf": use_multitf,
+            "compact_htf": compact_htf,
+            "include_time_features": include_time_features,
+            "max_cost_to_stop_ratio": max_cost_to_stop_ratio,
             "confidence_threshold": effective_threshold,
             "target_atr_multiple": target_atr_multiple,
             "stop_atr_multiple": stop_atr_multiple,
@@ -402,8 +509,8 @@ def train_chronological_baseline(
             "feature_columns": features,
             "feature_set_version": "v1-basic-multitf",
             "training_range": [
-                train["candle_time"].min().isoformat(),
-                train["candle_time"].max().isoformat(),
+                train_fit["candle_time"].min().isoformat(),
+                train_fit["candle_time"].max().isoformat(),
             ],
         }, path)
         artifact_uri = str(path.resolve())
@@ -420,8 +527,8 @@ def train_chronological_baseline(
         "feature_columns": features,
         "classes": [str(value) for value in model.classes_.tolist()],
         "training_range": [
-            train["candle_time"].min().isoformat(),
-            train["candle_time"].max().isoformat(),
+            train_fit["candle_time"].min().isoformat(),
+            train_fit["candle_time"].max().isoformat(),
         ],
         "split_counts": {
             name: int(len(split)) for name, split in splits.items()
