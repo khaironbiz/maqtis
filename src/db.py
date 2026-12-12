@@ -43,17 +43,30 @@ def upsert_candles(df, instrument_code: str, timeframe: str) -> int:
     return len(df)
 
 
-def load_candles(instrument_code: str, timeframe: str) -> pd.DataFrame:
-    query = text("""
-        SELECT c.candle_time, c.open, c.high, c.low, c.close,
-               c.tick_volume, c.real_volume, c.spread_points
-        FROM market_candles c
-        JOIN instruments i ON i.instrument_id = c.instrument_id
-        WHERE i.code = :instrument AND c.timeframe = :timeframe
-        ORDER BY c.candle_time
-    """)
+def load_candles(instrument_code: str, timeframe: str, *, limit: int | None = None) -> pd.DataFrame:
+    if limit is not None and int(limit) > 0:
+        query = text("""
+            SELECT c.candle_time, c.open, c.high, c.low, c.close,
+                   c.tick_volume, c.real_volume, c.spread_points
+            FROM market_candles c
+            JOIN instruments i ON i.instrument_id = c.instrument_id
+            WHERE i.code = :instrument AND c.timeframe = :timeframe
+            ORDER BY c.candle_time DESC
+            LIMIT :limit
+        """)
+        params = {"instrument": instrument_code, "timeframe": timeframe, "limit": int(limit)}
+    else:
+        query = text("""
+            SELECT c.candle_time, c.open, c.high, c.low, c.close,
+                   c.tick_volume, c.real_volume, c.spread_points
+            FROM market_candles c
+            JOIN instruments i ON i.instrument_id = c.instrument_id
+            WHERE i.code = :instrument AND c.timeframe = :timeframe
+            ORDER BY c.candle_time
+        """)
+        params = {"instrument": instrument_code, "timeframe": timeframe}
     with engine.connect() as conn:
-        rows = conn.execute(query, {"instrument": instrument_code, "timeframe": timeframe}).mappings().all()
+        rows = conn.execute(query, params).mappings().all()
     if not rows:
         return pd.DataFrame(columns=[
             "candle_time", "open", "high", "low", "close",
@@ -63,7 +76,7 @@ def load_candles(instrument_code: str, timeframe: str) -> pd.DataFrame:
     out["candle_time"] = pd.to_datetime(out["candle_time"], utc=True)
     for column in ("open", "high", "low", "close"):
         out[column] = pd.to_numeric(out[column], errors="coerce")
-    return out
+    return out.sort_values("candle_time").reset_index(drop=True)
 
 
 def upsert_features(df: pd.DataFrame, instrument_code: str, timeframe: str, feature_set_version: str) -> int:
@@ -115,8 +128,15 @@ def upsert_features(df: pd.DataFrame, instrument_code: str, timeframe: str, feat
     return len(df)
 
 
-def load_feature_frames(instrument_code: str, timeframe: str, feature_set_version: str) -> pd.DataFrame:
-    query = text("""
+def load_feature_frames(
+    instrument_code: str,
+    timeframe: str,
+    feature_set_version: str,
+    *,
+    limit: int | None = None,
+) -> pd.DataFrame:
+    order_clause = "ORDER BY c.candle_time DESC LIMIT :limit" if (limit is not None and int(limit) > 0) else "ORDER BY c.candle_time"
+    query = text(f"""
         SELECT c.candle_time, c.open, c.high, c.low, c.close,
                c.tick_volume, c.real_volume, c.spread_points,
                f.features
@@ -128,14 +148,17 @@ def load_feature_frames(instrument_code: str, timeframe: str, feature_set_versio
          AND f.candle_time = c.candle_time
          AND f.feature_set_version = :version
         WHERE i.code = :instrument AND c.timeframe = :timeframe
-        ORDER BY c.candle_time
+        {order_clause}
     """)
+    params: dict = {
+        "instrument": instrument_code,
+        "timeframe": timeframe,
+        "version": feature_set_version,
+    }
+    if limit is not None and int(limit) > 0:
+        params["limit"] = int(limit)
     with engine.connect() as conn:
-        rows = conn.execute(query, {
-            "instrument": instrument_code,
-            "timeframe": timeframe,
-            "version": feature_set_version,
-        }).mappings().all()
+        rows = conn.execute(query, params).mappings().all()
     if not rows:
         return pd.DataFrame()
 
@@ -151,7 +174,7 @@ def load_feature_frames(instrument_code: str, timeframe: str, feature_set_versio
     out["candle_time"] = pd.to_datetime(out["candle_time"], utc=True)
     for column in ("open", "high", "low", "close"):
         out[column] = pd.to_numeric(out[column], errors="coerce")
-    return out
+    return out.sort_values("candle_time").reset_index(drop=True)
 
 
 def persist_model_run(

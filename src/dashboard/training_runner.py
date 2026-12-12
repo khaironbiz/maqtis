@@ -24,6 +24,7 @@ VALID_TIMEFRAMES = ("M1", "M5", "M15", "M30", "H1", "H4", "D1")
 VALID_MODEL_TYPES = ("lightgbm", "xgboost", "logistic")
 VALID_STRATEGY_MODES = ("trend", "ranging")
 VALID_RR_RATIOS = ("1:1", "1.2:1", "1.5:1", "2:1", "2.5:1", "3:1", "4:1", "5:1")
+VALID_LOOKBACK_YEARS = (3, 5, 7, 10, 0)
 DEFAULT_MULTI_TIMEFRAMES = ("D1", "H4", "H1", "M15")
 INSTRUMENT_PATTERN = re.compile(r"^[A-Z0-9._-]{2,32}$")
 VERSION_PATTERN = re.compile(r"^[a-zA-Z0-9._-]{1,32}$")
@@ -52,6 +53,7 @@ class TrainingConfig:
     session_start_hour: int | None = None
     session_end_hour: int | None = None
     use_session_filter: bool | None = None
+    max_lookback_years: float = 0.0
     run_features: bool = True
     run_training: bool = True
     run_backtest: bool = True
@@ -68,6 +70,7 @@ def validate_training_config(config: TrainingConfig) -> TrainingConfig:
     confidence_threshold = float(config.confidence_threshold)
     target_atr_multiple = float(config.target_atr_multiple)
     stop_atr_multiple = float(config.stop_atr_multiple)
+    max_lookback_years = float(config.max_lookback_years or 0.0)
 
     if not INSTRUMENT_PATTERN.match(instrument):
         raise ValueError(f"Instrumen tidak valid: {config.instrument!r}")
@@ -91,6 +94,8 @@ def validate_training_config(config: TrainingConfig) -> TrainingConfig:
         raise ValueError("Stop ATR (SL) harus berada di antara 0.2 dan 20.0.")
     if not (1 <= int(config.time_horizon) <= 500):
         raise ValueError("Time horizon harus berada di antara 1 dan 500.")
+    if not (0.0 <= max_lookback_years <= 50.0):
+        raise ValueError("Rentang data training (tahun kebelakang) harus berada di antara 0 dan 50.")
     if not (config.run_features or config.run_training or config.run_backtest):
         raise ValueError("Pilih minimal satu tahap (fitur, training, atau backtest).")
 
@@ -130,6 +135,7 @@ def validate_training_config(config: TrainingConfig) -> TrainingConfig:
         session_start_hour=sess_start,
         session_end_hour=sess_end,
         use_session_filter=eff_use_session,
+        max_lookback_years=max_lookback_years,
         run_features=bool(config.run_features),
         run_training=bool(config.run_training),
         run_backtest=bool(config.run_backtest),
@@ -144,6 +150,11 @@ def build_training_commands(
     python_bin = python_executable or sys.executable
     slug = clean.instrument.lower()
     model_artifact = f"artifacts/{clean.instrument}_{clean.timeframe}_{clean.model_version}.joblib"
+    lookback_arg = (
+        str(int(clean.max_lookback_years))
+        if clean.max_lookback_years > 0 and clean.max_lookback_years.is_integer()
+        else (f"{clean.max_lookback_years:g}" if clean.max_lookback_years > 0 else None)
+    )
 
     commands: list[tuple[str, str, list[str]]] = []
     if clean.run_features:
@@ -190,6 +201,8 @@ def build_training_commands(
             ])
         elif default_session_hours(clean.timeframe, clean.strategy_mode, instrument=clean.instrument)[0] is not None:
             train_cmd.append("--no-session-filter")
+        if lookback_arg is not None:
+            train_cmd.extend(["--max-lookback-years", lookback_arg])
         commands.append((
             "training",
             f"Latih & simpan model ({clean.model_type})",
@@ -214,6 +227,8 @@ def build_training_commands(
             ])
         elif default_session_hours(clean.timeframe, clean.strategy_mode, instrument=clean.instrument)[0] is not None:
             bt_cmd.append("--no-session-filter")
+        if lookback_arg is not None:
+            bt_cmd.extend(["--max-lookback-years", lookback_arg])
         commands.append((
             "backtest",
             "Evaluasi backtest (Fase 4)",
@@ -373,6 +388,7 @@ def start_auto_optimize_job(
     session_start_hour: int | None = None,
     session_end_hour: int | None = None,
     use_session_filter: bool | None = None,
+    max_lookback_years: float = 0.0,
     state_path: Path = DEFAULT_STATE_PATH,
     log_path: Path = DEFAULT_LOG_PATH,
     python_executable: str | None = None,
@@ -400,6 +416,7 @@ def start_auto_optimize_job(
             session_start_hour=session_start_hour,
             session_end_hour=session_end_hour,
             use_session_filter=use_session_filter,
+            max_lookback_years=max_lookback_years,
             run_features=refresh_features,
             run_training=True,
             run_backtest=False,
@@ -450,6 +467,13 @@ def start_auto_optimize_job(
         ])
     elif default_session_hours(clean.timeframe, clean.strategy_mode, instrument=clean.instrument)[0] is not None:
         opt_cmd.append("--no-session-filter")
+    if clean.max_lookback_years > 0:
+        lookback_arg = (
+            str(int(clean.max_lookback_years))
+            if clean.max_lookback_years.is_integer()
+            else f"{clean.max_lookback_years:g}"
+        )
+        opt_cmd.extend(["--max-lookback-years", lookback_arg])
     commands.append((
         "auto_optimize",
         "Walk-Forward Auto-Tuning & Champion-Challenger",

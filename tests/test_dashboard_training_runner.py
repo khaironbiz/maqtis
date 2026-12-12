@@ -1,10 +1,12 @@
 import pytest
 
 from src.dashboard.training_runner import (
+    VALID_LOOKBACK_YEARS,
     TrainingConfig,
     build_training_commands,
     read_training_log,
     read_training_status,
+    start_auto_optimize_job,
     start_training_job,
     validate_training_config,
 )
@@ -106,4 +108,61 @@ def test_session_filter_defaults_for_m15_m30_and_cli_flags():
     )
     assert "--no-session-filter" in cmds_disabled[1][2]
     assert "--no-session-filter" in cmds_disabled[2][2]
+
+
+def test_lookback_years_options_validation_and_cli_flags(tmp_path, monkeypatch):
+    from src.dashboard import training_runner
+
+    for years in (3, 5, 7, 10):
+        assert years in VALID_LOOKBACK_YEARS
+        clean = validate_training_config(
+            TrainingConfig(instrument="XAUUSD", timeframe="H1", max_lookback_years=years)
+        )
+        assert clean.max_lookback_years == float(years)
+        cmds = build_training_commands(clean, python_executable="python")
+        assert "--max-lookback-years" in cmds[1][2]
+        assert cmds[1][2][cmds[1][2].index("--max-lookback-years") + 1] == str(years)
+        assert "--max-lookback-years" in cmds[2][2]
+        assert cmds[2][2][cmds[2][2].index("--max-lookback-years") + 1] == str(years)
+
+    cmds_all = build_training_commands(
+        TrainingConfig(instrument="XAUUSD", timeframe="H1", max_lookback_years=0),
+        python_executable="python",
+    )
+    assert "--max-lookback-years" not in cmds_all[1][2]
+    assert "--max-lookback-years" not in cmds_all[2][2]
+
+    with pytest.raises(ValueError):
+        validate_training_config(TrainingConfig(instrument="XAUUSD", max_lookback_years=-1))
+
+    recorded_cmds = []
+
+    class DummyProc:
+        returncode = 0
+        stdout = "ok\n"
+
+    def fake_run(cmd, *args, **kwargs):
+        recorded_cmds.append(cmd)
+        return DummyProc()
+
+    monkeypatch.setattr(training_runner.subprocess, "run", fake_run)
+    state_path = tmp_path / "auto-status.json"
+    log_path = tmp_path / "auto.log"
+    start_auto_optimize_job(
+        instrument="GBPUSD",
+        timeframe="H4",
+        refresh_features=False,
+        max_lookback_years=7,
+        state_path=state_path,
+        log_path=log_path,
+        python_executable="python",
+    )
+    training_runner._ACTIVE_THREAD.join(timeout=5)
+    assert len(recorded_cmds) == 1
+    assert "--max-lookback-years" in recorded_cmds[0]
+    assert recorded_cmds[0][recorded_cmds[0].index("--max-lookback-years") + 1] == "7"
+    status = read_training_status(state_path)
+    assert status["status"] == "completed"
+    assert status["config"]["max_lookback_years"] == 7.0
+
 

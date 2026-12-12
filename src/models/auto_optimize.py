@@ -459,7 +459,12 @@ def run_auto_optimize(
         frame = add_basic_features(frame)
     if mode == "ranging":
         frame = ensure_ranging_features(frame)
-    frame = filter_lookback_window(frame, max_lookback_years=max_lookback_years)
+    eff_lookback = (
+        float(max_lookback_years)
+        if max_lookback_years is not None and float(max_lookback_years) > 0
+        else None
+    )
+    frame = filter_lookback_window(frame, max_lookback_years=eff_lookback)
 
     if use_session_filter is False:
         eff_session_start, eff_session_end = None, None
@@ -547,6 +552,7 @@ def run_auto_optimize(
         session_end_hour=eff_session_end,
         strategy_mode=mode,
         ranging_adx_max=ranging_adx_max,
+        max_lookback_years=eff_lookback,
         recency_half_life_years=recency_half_life_years,
         refit_on_train_val=True,
     )
@@ -610,6 +616,7 @@ def run_auto_optimize(
         "strategy_mode": mode,
         "ranging_adx_max": float(ranging_adx_max) if mode == "ranging" else None,
         "use_multitf": use_multitf,
+        "max_lookback_years": eff_lookback,
         "confidence_threshold": winner.best_threshold,
         "promotion": verdict,
         "test_range": [
@@ -633,6 +640,7 @@ def run_auto_optimize(
             "session_start_hour": eff_session_start,
             "session_end_hour": eff_session_end,
             "max_cost_to_stop_ratio": max_cost_to_stop_ratio,
+            "max_lookback_years": eff_lookback,
             "intrabar_rule": "If stop and target are both touched, stop is filled first",
         },
         "model_backtest": model_bt,
@@ -659,6 +667,7 @@ def run_auto_optimize(
                 "strategy_mode": mode,
                 "ranging_adx_max": float(ranging_adx_max) if mode == "ranging" else None,
                 "use_multitf": use_multitf,
+                "max_lookback_years": eff_lookback,
                 "confidence_threshold": winner.best_threshold,
                 "walk_forward": asdict(winner),
                 "promotion": verdict,
@@ -693,6 +702,7 @@ def run_auto_optimize(
         "timeframe": timeframe,
         "strategy_mode": mode,
         "ranging_adx_max": float(ranging_adx_max) if mode == "ranging" else None,
+        "max_lookback_years": eff_lookback,
         "evaluated_at": datetime.now(timezone.utc).isoformat(),
         "model_version": model_version,
         "winner": asdict(winner),

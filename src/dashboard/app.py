@@ -1260,7 +1260,13 @@ def _render_training_status() -> None:
 
     job_status = status.get("status", "unknown")
     cfg = status.get("config") or {}
-    label = f"{cfg.get('instrument', '?')} ({cfg.get('timeframe', '?')}) · {cfg.get('model_version', '?')}"
+    lookback = float(cfg.get("max_lookback_years") or 0.0)
+    lookback_tag = (
+        f" · {int(lookback) if lookback.is_integer() else lookback:g} thn"
+        if lookback > 0
+        else ""
+    )
+    label = f"{cfg.get('instrument', '?')} ({cfg.get('timeframe', '?')}{lookback_tag}) · {cfg.get('model_version', '?')}"
 
     if job_status == "running":
         st.info(f"Training sedang berjalan untuk **{label}** — tahap saat ini: **{status.get('current_stage') or '…'}**")
@@ -1334,7 +1340,7 @@ def show_training_guide(
                 help="Disarankan 24–32 candle saat menguji rasio RR tinggi seperti 3:1 atau 4:1.",
             )
             auto_multitf = a4.checkbox("Fitur multi-TF (D1/H4/H1)", value=True, key="auto_multitf")
-            ar1, ar2 = st.columns([2.0, 1.0])
+            ar1, ar2, ar3 = st.columns([1.4, 1.2, 0.9])
             auto_strategy_label = ar1.selectbox(
                 "Mode strategi",
                 ["Trend / Breakout", "Sideway / Ranging (Hybrid)"],
@@ -1342,9 +1348,17 @@ def show_training_guide(
                 key="auto_strategy_mode",
                 help="Sideway / Ranging (Hybrid): aktifkan regime filter ADX + fitur mean-reversion (BB %B, Z-Score, Stochastic, Range Pos).",
             )
+            auto_lookback_years = ar2.selectbox(
+                "Rentang data training",
+                list(training_runner.VALID_LOOKBACK_YEARS),
+                index=1,
+                format_func=lambda y: f"{y} tahun kebelakang" if y > 0 else "Semua histori (tanpa batas)",
+                key="auto_lookback_years",
+                help="Pilih rentang histori dari candle terbaru (3, 5, 7, atau 10 tahun kebelakang) untuk melatih model.",
+            )
             auto_adx_max = 25.0
             if auto_strategy_label.startswith("Sideway"):
-                auto_adx_max = ar2.number_input(
+                auto_adx_max = ar3.number_input(
                     "Max ADX (ranging)",
                     min_value=5.0,
                     max_value=60.0,
@@ -1434,6 +1448,7 @@ def show_training_guide(
                     session_start_hour=eff_start,
                     session_end_hour=eff_end,
                     use_session_filter=eff_use_sess,
+                    max_lookback_years=float(auto_lookback_years),
                 )
                 st.rerun()
             except (ValueError, RuntimeError) as error:
@@ -1450,9 +1465,15 @@ def show_training_guide(
 
             cands = opt_summary.get("candidates") or []
             if cands:
+                opt_lb = opt_summary.get("max_lookback_years")
+                opt_lb_text = (
+                    f" · {int(opt_lb) if float(opt_lb).is_integer() else opt_lb} thn"
+                    if opt_lb and float(opt_lb) > 0
+                    else ""
+                )
                 st.caption(
                     f"Hasil Walk-Forward terbaru untuk {opt_summary.get('instrument')} / "
-                    f"{opt_summary.get('timeframe')} ({format_utc(opt_summary.get('evaluated_at'))})"
+                    f"{opt_summary.get('timeframe')}{opt_lb_text} ({format_utc(opt_summary.get('evaluated_at'))})"
                 )
                 st.dataframe(pd.DataFrame(cands), width="stretch", hide_index=True)
 
@@ -1527,7 +1548,15 @@ def show_training_guide(
                     key="manual_adx_max",
                 )
 
-            ms1, ms2, ms3 = st.columns([1.4, 1.0, 1.0])
+            ms0, ms1, ms2, ms3 = st.columns([1.1, 1.4, 0.8, 0.8])
+            manual_lookback_years = ms0.selectbox(
+                "Rentang data training",
+                list(training_runner.VALID_LOOKBACK_YEARS),
+                index=1,
+                format_func=lambda y: f"{y} tahun kebelakang" if y > 0 else "Semua histori (tanpa batas)",
+                key="manual_lookback_years",
+                help="Pilih rentang histori dari candle terbaru (3, 5, 7, atau 10 tahun kebelakang) untuk melatih model.",
+            )
             manual_session_mode = ms1.selectbox(
                 "Filter sesi jam (UTC)",
                 ["Otomatis (Trend: 07-19 · Ranging: 19-07 UTC)", "Aktif (kustom)", "Nonaktif (24 jam)"],
@@ -1603,6 +1632,7 @@ def show_training_guide(
                     session_start_hour=m_start,
                     session_end_hour=m_end,
                     use_session_filter=m_use_sess,
+                    max_lookback_years=float(manual_lookback_years),
                     run_features=run_features,
                     run_training=run_training,
                     run_backtest=run_backtest,

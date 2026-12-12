@@ -487,6 +487,11 @@ def train_chronological_baseline(
         )
         effective_threshold = threshold_tuning["selected_threshold"]
 
+    eff_lookback = (
+        float(max_lookback_years)
+        if max_lookback_years is not None and float(max_lookback_years) > 0
+        else None
+    )
     artifact_uri = None
     if artifact_path:
         path = Path(artifact_path)
@@ -500,6 +505,7 @@ def train_chronological_baseline(
             "compact_htf": compact_htf,
             "include_time_features": include_time_features,
             "max_cost_to_stop_ratio": max_cost_to_stop_ratio,
+            "max_lookback_years": eff_lookback,
             "confidence_threshold": effective_threshold,
             "target_atr_multiple": target_atr_multiple,
             "stop_atr_multiple": stop_atr_multiple,
@@ -521,6 +527,7 @@ def train_chronological_baseline(
         "strategy_mode": mode,
         "ranging_adx_max": float(ranging_adx_max),
         "use_multitf": use_multitf,
+        "max_lookback_years": eff_lookback,
         "confidence_threshold": effective_threshold,
         "session_start_hour": session_start_hour,
         "session_end_hour": session_end_hour,

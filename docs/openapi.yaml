@@ -1,0 +1,774 @@
+openapi: 3.1.0
+info:
+  title: MAQTIS Prediction API
+  summary: REST API prediksi arah trading XAUUSD / FX berbasis machine learning.
+  description: 'API service prediksi sinyal trading (`BUY` / `SELL` / `FLAT`) dari
+    proyek MAQTIS menggunakan model `scikit-learn`, `XGBoost`, dan `LightGBM`.
+
+
+    ### Dua Mode Prediksi
+
+    - **Opsi 1 (`/predict/latest`)**: Mengambil candle & fitur terbaru langsung dari
+    PostgreSQL.
+
+    - **Opsi 2 (`/predict`)**: *Stateless*, menghitung fitur langsung dari payload
+    OHLCV JSON yang dikirim client.
+
+
+    ### Autentikasi
+
+    Jika `API_KEY` diset di `.env`, gunakan tombol **Authorize** di Swagger UI dengan
+    header `X-API-Key` atau `Authorization: Bearer <token>`. Jika `API_KEY` kosong,
+    seluruh endpoint dapat diakses tanpa token.'
+  license:
+    name: Internal / Experimental Research Prototype
+  version: 1.0.0
+paths:
+  /health:
+    get:
+      tags:
+      - System
+      summary: Cek status API & database
+      description: Endpoint publik untuk memeriksa apakah service FastAPI aktif, koneksi
+        PostgreSQL tersedia, dan berapa banyak model `.joblib` ditemukan.
+      operationId: health_health_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+  /models:
+    get:
+      tags:
+      - Models
+      summary: Daftar model .joblib tersedia
+      description: Mengembalikan daftar model terlatih di folder `artifacts/` beserta
+        metadata `model_type`, `strategy_mode`, `confidence_threshold`, dan `use_multitf`.
+      operationId: get_models_models_get
+      security:
+      - APIKeyHeader: []
+      - HTTPBearer: []
+      parameters:
+      - name: instrument
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: Filter kode instrumen, mis. `XAUUSD`
+          title: Instrument
+        description: Filter kode instrumen, mis. `XAUUSD`
+      - name: timeframe
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: Filter timeframe, mis. `M15`
+          title: Timeframe
+        description: Filter timeframe, mis. `M15`
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModelsListResponse'
+        '401':
+          description: API key tidak valid atau tidak disertakan.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /predict/latest:
+    post:
+      tags:
+      - Prediction
+      summary: Prediksi terbaru dari database (POST)
+      description: 'Opsi 1: Mengambil 300 candle/fitur terakhir dari PostgreSQL dan
+        mengembalikan prediksi arah trading terbaru.'
+      operationId: predict_latest_post_predict_latest_post
+      security:
+      - APIKeyHeader: []
+      - HTTPBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PredictLatestRequest'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PredictionResponse'
+        '401':
+          description: API key tidak valid atau tidak disertakan.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: File model `.joblib` tidak ditemukan.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Payload tidak valid atau data fitur tidak mencukupi.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Database PostgreSQL tidak dapat diakses.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    get:
+      tags:
+      - Prediction
+      summary: Prediksi terbaru dari database (GET)
+      description: 'Opsi 1 versi GET: Menggunakan query parameter `instrument`, `timeframe`,
+        `model_file`, dan `feature_set_version`.'
+      operationId: predict_latest_get_predict_latest_get
+      security:
+      - APIKeyHeader: []
+      - HTTPBearer: []
+      parameters:
+      - name: instrument
+        in: query
+        required: false
+        schema:
+          type: string
+          description: Kode instrumen, mis. `XAUUSD`
+          default: XAUUSD
+          title: Instrument
+        description: Kode instrumen, mis. `XAUUSD`
+      - name: timeframe
+        in: query
+        required: false
+        schema:
+          type: string
+          description: Timeframe dasar, mis. `M15`
+          default: M15
+          title: Timeframe
+        description: Timeframe dasar, mis. `M15`
+      - name: model_file
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: Nama file `.joblib` (opsional)
+          title: Model File
+        description: Nama file `.joblib` (opsional)
+      - name: feature_set_version
+        in: query
+        required: false
+        schema:
+          type: string
+          description: Versi feature set DB
+          default: v1-basic-multitf
+          title: Feature Set Version
+        description: Versi feature set DB
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PredictionResponse'
+        '401':
+          description: API key tidak valid atau tidak disertakan.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: File model `.joblib` tidak ditemukan.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Payload tidak valid atau data fitur tidak mencukupi.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Database PostgreSQL tidak dapat diakses.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /predict:
+    post:
+      tags:
+      - Prediction
+      summary: Prediksi stateless dari payload OHLCV
+      description: 'Opsi 2: Menghitung indikator teknikal secara langsung dari array
+        `candles` di body request (disarankan minimal 120 candle). Jika model memakai
+        fitur multi-timeframe (`use_multitf: true`), sertakan `higher_timeframe_candles`
+        sesuai timeframe yang dibutuhkan (mis. `H1`, `H4`, `D1`).'
+      operationId: predict_candles_post_predict_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PredictFromCandlesRequest'
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PredictionResponse'
+        '401':
+          description: API key tidak valid atau tidak disertakan.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: File model `.joblib` tidak ditemukan.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Payload tidak valid atau data fitur tidak mencukupi.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+      security:
+      - APIKeyHeader: []
+      - HTTPBearer: []
+components:
+  schemas:
+    CandleInput:
+      properties:
+        candle_time:
+          type: string
+          format: date-time
+          title: Candle Time
+          description: Waktu pembukaan candle dalam format ISO-8601 UTC.
+        open:
+          type: number
+          exclusiveMinimum: 0.0
+          title: Open
+          description: Harga open candle (> 0).
+        high:
+          type: number
+          exclusiveMinimum: 0.0
+          title: High
+          description: Harga tertinggi candle (>= max(open, close)).
+        low:
+          type: number
+          exclusiveMinimum: 0.0
+          title: Low
+          description: Harga terendah candle (<= min(open, close)).
+        close:
+          type: number
+          exclusiveMinimum: 0.0
+          title: Close
+          description: Harga penutupan candle (> 0).
+        tick_volume:
+          anyOf:
+          - type: number
+            minimum: 0.0
+          - type: 'null'
+          title: Tick Volume
+          description: Tick volume broker (opsional).
+        real_volume:
+          anyOf:
+          - type: number
+            minimum: 0.0
+          - type: 'null'
+          title: Real Volume
+          description: Real volume (opsional).
+        spread_points:
+          anyOf:
+          - type: number
+            minimum: 0.0
+          - type: 'null'
+          title: Spread Points
+          description: Spread dalam points (opsional).
+      type: object
+      required:
+      - candle_time
+      - open
+      - high
+      - low
+      - close
+      title: CandleInput
+      example:
+        candle_time: '2026-12-11T21:45:00Z'
+        close: 3725.79
+        high: 3727.5
+        low: 3723.2
+        open: 3724.1
+        spread_points: 20
+        tick_volume: 1240
+    ErrorResponse:
+      properties:
+        detail:
+          type: string
+          title: Detail
+          description: Pesan penjelasan error dari server.
+      type: object
+      required:
+      - detail
+      title: ErrorResponse
+      example:
+        detail: Tidak ada file model .joblib untuk XAUUSD (M15) di artifacts.
+    HTTPValidationError:
+      properties:
+        detail:
+          items:
+            $ref: '#/components/schemas/ValidationError'
+          type: array
+          title: Detail
+      type: object
+      title: HTTPValidationError
+    HealthResponse:
+      properties:
+        status:
+          type: string
+          const: ok
+          title: Status
+          description: Status layanan API.
+        database:
+          type: string
+          enum:
+          - ok
+          - unavailable
+          title: Database
+          description: Status koneksi PostgreSQL.
+        artifacts_dir:
+          type: string
+          title: Artifacts Dir
+          description: Direktori penyimpanan file model .joblib.
+        model_count:
+          type: integer
+          title: Model Count
+          description: Jumlah file model .joblib yang ditemukan.
+      type: object
+      required:
+      - status
+      - database
+      - artifacts_dir
+      - model_count
+      title: HealthResponse
+      example:
+        artifacts_dir: artifacts
+        database: ok
+        model_count: 19
+        status: ok
+    ModelArtifactInfo:
+      properties:
+        model_file:
+          type: string
+          title: Model File
+          description: Nama file model .joblib.
+        instrument:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Instrument
+          description: Kode instrumen dari nama file.
+        timeframe:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Timeframe
+          description: Timeframe dari nama file.
+        model_type:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Model Type
+          description: Jenis algoritma model.
+        strategy_mode:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Strategy Mode
+          description: Mode strategi (trend atau ranging).
+        confidence_threshold:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Confidence Threshold
+          description: Threshold confidence model.
+        use_multitf:
+          type: boolean
+          title: Use Multitf
+          description: Apakah model memakai fitur higher timeframe.
+          default: false
+        feature_count:
+          type: integer
+          title: Feature Count
+          description: Jumlah fitur input model.
+          default: 0
+        training_range:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: 'null'
+          title: Training Range
+          description: Rentang tanggal data training [awal, akhir].
+        modified_at:
+          type: string
+          title: Modified At
+          description: Waktu modifikasi terakhir file (ISO-8601 UTC).
+      type: object
+      required:
+      - model_file
+      - modified_at
+      title: ModelArtifactInfo
+    ModelsListResponse:
+      properties:
+        count:
+          type: integer
+          title: Count
+          description: Jumlah model yang cocok.
+        models:
+          items:
+            $ref: '#/components/schemas/ModelArtifactInfo'
+          type: array
+          title: Models
+          description: Daftar metadata model .joblib.
+      type: object
+      required:
+      - count
+      - models
+      title: ModelsListResponse
+      example:
+        count: 1
+        models:
+        - confidence_threshold: 0.55
+          feature_count: 19
+          instrument: XAUUSD
+          model_file: XAUUSD_M15_phase3-v1.joblib
+          model_type: logistic
+          modified_at: '2026-12-10T23:36:00+00:00'
+          strategy_mode: trend
+          timeframe: M15
+          training_range:
+          - '2021-12-10T00:00:00+00:00'
+          - '2025-12-01T00:00:00+00:00'
+          use_multitf: false
+    PredictFromCandlesRequest:
+      properties:
+        instrument:
+          type: string
+          minLength: 1
+          title: Instrument
+          description: Kode instrumen pasar.
+          default: XAUUSD
+        timeframe:
+          type: string
+          minLength: 1
+          title: Timeframe
+          description: Timeframe dasar dari array candles.
+          default: M15
+        model_file:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Model File
+          description: Nama file .joblib di folder artifacts/. Kosongkan untuk otomatis
+            pilih model terbaru.
+        candles:
+          items:
+            $ref: '#/components/schemas/CandleInput'
+          type: array
+          minItems: 1
+          title: Candles
+          description: Daftar candle tertutup urut lama ke baru. Disarankan minimal
+            ~120 candle agar indikator rolling(100) seperti atr_percentile_100 tidak
+            bernilai NaN.
+        higher_timeframe_candles:
+          anyOf:
+          - additionalProperties:
+              items:
+                $ref: '#/components/schemas/CandleInput'
+              type: array
+            type: object
+          - type: 'null'
+          title: Higher Timeframe Candles
+          description: 'Opsional (wajib jika model memakai use_multitf=true). Map
+            timeframe lebih tinggi ke list candle OHLCV, mis. {''H1'': [...], ''H4'':
+            [...], ''D1'': [...]}.'
+      type: object
+      required:
+      - candles
+      title: PredictFromCandlesRequest
+      example:
+        candles:
+        - candle_time: '2026-12-11T21:30:00Z'
+          close: 3724.1
+          high: 3725.1
+          low: 3721.8
+          open: 3722.4
+          spread_points: 20
+          tick_volume: 980
+        - candle_time: '2026-12-11T21:45:00Z'
+          close: 3725.79
+          high: 3727.5
+          low: 3723.2
+          open: 3724.1
+          spread_points: 20
+          tick_volume: 1240
+        higher_timeframe_candles:
+          H1:
+          - candle_time: '2026-12-11T21:00:00Z'
+            close: 3725.79
+            high: 3728.0
+            low: 3719.5
+            open: 3720.0
+        instrument: XAUUSD
+        model_file: XAUUSD_M15_phase3-v1.joblib
+        timeframe: M15
+    PredictLatestRequest:
+      properties:
+        instrument:
+          type: string
+          minLength: 1
+          title: Instrument
+          description: Kode instrumen pasar, mis. XAUUSD, EURUSD, GBPUSD, USDJPY.
+          default: XAUUSD
+        timeframe:
+          type: string
+          minLength: 1
+          title: Timeframe
+          description: Timeframe candle (M1, M5, M15, M30, H1, H4, D1).
+          default: M15
+        model_file:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Model File
+          description: Nama file .joblib di folder artifacts/. Kosongkan untuk otomatis
+            pilih model terbaru.
+        feature_set_version:
+          type: string
+          minLength: 1
+          title: Feature Set Version
+          description: Versi feature set di tabel feature_values PostgreSQL.
+          default: v1-basic-multitf
+      type: object
+      title: PredictLatestRequest
+      example:
+        feature_set_version: v1-basic-multitf
+        instrument: XAUUSD
+        model_file: XAUUSD_M15_phase3-v1.joblib
+        timeframe: M15
+    PredictionResponse:
+      properties:
+        instrument:
+          type: string
+          title: Instrument
+          description: Kode instrumen.
+        timeframe:
+          type: string
+          title: Timeframe
+          description: Timeframe prediksi.
+        model_file:
+          type: string
+          title: Model File
+          description: Nama file model .joblib yang dipakai.
+        model_type:
+          type: string
+          title: Model Type
+          description: Tipe classifier (logistic, lightgbm, xgboost).
+        strategy_mode:
+          type: string
+          title: Strategy Mode
+          description: Mode strategi model (trend atau ranging).
+        confidence_threshold:
+          type: number
+          title: Confidence Threshold
+          description: Ambang probabilitas minimum untuk sinyal BUY/SELL.
+        target_atr_multiple:
+          type: number
+          title: Target Atr Multiple
+          description: Pengali ATR untuk Take Profit.
+        stop_atr_multiple:
+          type: number
+          title: Stop Atr Multiple
+          description: Pengali ATR untuk Stop Loss.
+        session_start_hour:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Session Start Hour
+          description: Jam mulai sesi aktif (UTC).
+        session_end_hour:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Session End Hour
+          description: Jam akhir sesi aktif (UTC).
+        session_filtered:
+          type: boolean
+          title: Session Filtered
+          description: True jika sinyal BUY/SELL ditahan menjadi FLAT oleh filter
+            jam sesi.
+        regime_filtered:
+          type: boolean
+          title: Regime Filtered
+          description: True jika sinyal ditahan menjadi FLAT oleh filter regime ranging.
+          default: false
+        candle_time:
+          type: string
+          title: Candle Time
+          description: Timestamp candle terakhir yang dievaluasi (ISO-8601 UTC).
+        direction:
+          type: string
+          enum:
+          - BUY
+          - SELL
+          - FLAT
+          title: Direction
+          description: Keputusan arah prediksi final.
+        entry_price:
+          type: number
+          title: Entry Price
+          description: Harga close candle terakhir.
+        atr_14:
+          type: number
+          title: Atr 14
+          description: Nilai ATR(14) pada candle terakhir.
+        stop_loss:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Stop Loss
+          description: Level Stop Loss berbasis ATR (null jika FLAT).
+        take_profit:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Take Profit
+          description: Level Take Profit berbasis ATR (null jika FLAT).
+        probabilities:
+          additionalProperties:
+            type: number
+          type: object
+          title: Probabilities
+          description: Probabilitas per kelas (BUY, FLAT, SELL).
+        source:
+          type: string
+          enum:
+          - database
+          - candles
+          title: Source
+          description: Sumber data prediksi (database atau candles).
+      type: object
+      required:
+      - instrument
+      - timeframe
+      - model_file
+      - model_type
+      - strategy_mode
+      - confidence_threshold
+      - target_atr_multiple
+      - stop_atr_multiple
+      - session_filtered
+      - candle_time
+      - direction
+      - entry_price
+      - atr_14
+      - probabilities
+      - source
+      title: PredictionResponse
+      example:
+        atr_14: 5.7
+        candle_time: '2026-12-11T14:45:00+00:00'
+        confidence_threshold: 0.55
+        direction: BUY
+        entry_price: 3725.79
+        instrument: XAUUSD
+        model_file: XAUUSD_M15_phase3-v1.joblib
+        model_type: lightgbm
+        probabilities:
+          BUY: 0.62
+          FLAT: 0.21
+          SELL: 0.17
+        regime_filtered: false
+        session_end_hour: 19
+        session_filtered: false
+        session_start_hour: 7
+        source: candles
+        stop_atr_multiple: 1.0
+        stop_loss: 3720.09
+        strategy_mode: trend
+        take_profit: 3737.19
+        target_atr_multiple: 2.0
+        timeframe: M15
+    ValidationError:
+      properties:
+        loc:
+          items:
+            anyOf:
+            - type: string
+            - type: integer
+          type: array
+          title: Location
+        msg:
+          type: string
+          title: Message
+        type:
+          type: string
+          title: Error Type
+        input:
+          title: Input
+        ctx:
+          type: object
+          title: Context
+      type: object
+      required:
+      - loc
+      - msg
+      - type
+      title: ValidationError
+  securitySchemes:
+    APIKeyHeader:
+      type: apiKey
+      description: API Key melalui header `X-API-Key` (opsional jika `API_KEY` di
+        `.env` kosong).
+      in: header
+      name: X-API-Key
+    HTTPBearer:
+      type: http
+      description: 'API Key melalui header `Authorization: Bearer <token>`.'
+      scheme: bearer
+tags:
+- name: System
+  description: Pemeriksaan kesehatan layanan API dan ketersediaan koneksi database.
+- name: Models
+  description: Inspeksi daftar artefak model `.joblib` beserta metadata training-nya.
+- name: Prediction
+  description: Endpoint prediksi sinyal (`BUY` / `SELL` / `FLAT`) beserta level SL/TP
+    berbasis ATR. Mendukung mode database PostgreSQL (Opsi 1) dan mode stateless payload
+    OHLCV (Opsi 2).

@@ -20,7 +20,11 @@ from src.models.ranging import (
     normalize_strategy_mode,
     ranging_rule_baseline,
 )
-from src.models.training import apply_confidence_threshold, predict_probabilities
+from src.models.training import (
+    apply_confidence_threshold,
+    filter_lookback_window,
+    predict_probabilities,
+)
 
 
 INSTRUMENT_SPECS: dict[str, dict[str, float]] = {
@@ -102,6 +106,7 @@ def run_phase4(
     session_start_hour: int | None = None,
     session_end_hour: int | None = None,
     use_session_filter: bool | None = None,
+    max_lookback_years: float | None = None,
 ) -> dict:
     df = load_feature_frames(instrument, timeframe, feature_set_version)
     if df.empty:
@@ -128,8 +133,15 @@ def run_phase4(
     stop_atr_mult = float(model_payload.get("stop_atr_multiple", 1.0) or 1.0)
     time_horizon = int(model_payload.get("time_horizon", 16) or 16)
     max_cost_to_stop_ratio = model_payload.get("max_cost_to_stop_ratio")
+    eff_lookback = (
+        float(max_lookback_years)
+        if max_lookback_years is not None and float(max_lookback_years) > 0
+        else model_payload.get("max_lookback_years")
+    )
     eff_embargo = max(16, int(time_horizon))
 
+    if eff_lookback is not None and float(eff_lookback) > 0:
+        df = filter_lookback_window(df, max_lookback_years=float(eff_lookback))
     if strategy_mode == "ranging":
         df = ensure_ranging_features(df)
     splits = chronological_split(df.dropna(subset=["candle_time"]).copy(), embargo_rows=eff_embargo)
@@ -205,6 +217,7 @@ def run_phase4(
         "strategy_mode": strategy_mode,
         "ranging_adx_max": ranging_adx_max if strategy_mode == "ranging" else None,
         "use_multitf": bool(model_payload.get("use_multitf", False)),
+        "max_lookback_years": eff_lookback,
         "confidence_threshold": eff_threshold,
         "test_range": [
             test["candle_time"].min().isoformat(),
@@ -227,6 +240,7 @@ def run_phase4(
             "session_start_hour": eff_session_start,
             "session_end_hour": eff_session_end,
             "max_cost_to_stop_ratio": max_cost_to_stop_ratio,
+            "max_lookback_years": eff_lookback,
             "intrabar_rule": "If stop and target are both touched, stop is filled first",
         },
         "model_backtest": model_result,
@@ -251,6 +265,12 @@ def main():
     parser.add_argument("--session-start-hour", type=int, default=None, help="UTC start hour (inclusive) for session filter")
     parser.add_argument("--session-end-hour", type=int, default=None, help="UTC end hour (exclusive) for session filter")
     parser.add_argument("--no-session-filter", action="store_true", help="Disable session filter")
+    parser.add_argument(
+        "--max-lookback-years",
+        type=float,
+        default=None,
+        help="Optional lookback window in years (defaults to model artifact setting)",
+    )
     parser.add_argument("--report")
     args = parser.parse_args()
 
@@ -270,6 +290,7 @@ def main():
         session_start_hour=args.session_start_hour,
         session_end_hour=args.session_end_hour,
         use_session_filter=(False if args.no_session_filter else None),
+        max_lookback_years=args.max_lookback_years,
     )
     text = json.dumps(report, indent=2, default=str)
     print(text)

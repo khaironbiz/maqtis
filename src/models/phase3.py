@@ -28,6 +28,7 @@ from src.models.ranging import (
 from src.models.training import (
     SUPPORTED_MODEL_TYPES,
     apply_confidence_threshold,
+    filter_lookback_window,
     predict_probabilities,
     train_chronological_baseline,
 )
@@ -72,8 +73,14 @@ def run_phase3(
     use_session_filter: bool | None = None,
     strategy_mode: str = "trend",
     ranging_adx_max: float = DEFAULT_RANGING_ADX_MAX,
+    max_lookback_years: float | None = None,
 ) -> dict:
     mode = normalize_strategy_mode(strategy_mode)
+    eff_lookback = (
+        float(max_lookback_years)
+        if max_lookback_years is not None and float(max_lookback_years) > 0
+        else None
+    )
     frame = load_feature_frames(instrument, timeframe, feature_set_version)
     if frame.empty:
         return {
@@ -84,6 +91,7 @@ def run_phase3(
         }
     if mode == "ranging":
         frame = ensure_ranging_features(frame)
+    frame = filter_lookback_window(frame, max_lookback_years=eff_lookback)
 
     if use_session_filter is False:
         eff_session_start, eff_session_end = None, None
@@ -121,6 +129,7 @@ def run_phase3(
         session_end_hour=eff_session_end,
         strategy_mode=mode,
         ranging_adx_max=ranging_adx_max,
+        max_lookback_years=eff_lookback,
     )
 
     model_payload = joblib.load(artifact_path)
@@ -139,6 +148,7 @@ def run_phase3(
         "strategy_mode": mode,
         "ranging_adx_max": float(ranging_adx_max),
         "use_multitf": use_multitf,
+        "max_lookback_years": eff_lookback,
         "confidence_threshold": eff_threshold,
         "session_start_hour": eff_session_start,
         "session_end_hour": eff_session_end,
@@ -171,6 +181,7 @@ def run_phase3(
                 "strategy_mode": mode,
                 "ranging_adx_max": float(ranging_adx_max),
                 "use_multitf": use_multitf,
+                "max_lookback_years": eff_lookback,
                 "confidence_threshold": eff_threshold,
                 "validation": training["validation_metrics"],
                 "test": training["test_metrics"],
@@ -224,6 +235,12 @@ def main():
     parser.add_argument("--no-session-filter", action="store_true", help="Disable default session filter for M15/M30")
     parser.add_argument("--strategy-mode", choices=VALID_STRATEGY_MODES, default="trend")
     parser.add_argument("--ranging-adx-max", type=float, default=DEFAULT_RANGING_ADX_MAX)
+    parser.add_argument(
+        "--max-lookback-years",
+        type=float,
+        default=0.0,
+        help="Limit historical training window to N recent years (0 = all history)",
+    )
     parser.add_argument("--store", action="store_true")
     parser.add_argument("--report", help="Optional path for JSON report")
     args = parser.parse_args()
@@ -245,6 +262,7 @@ def main():
         use_session_filter=(False if args.no_session_filter else None),
         strategy_mode=args.strategy_mode,
         ranging_adx_max=args.ranging_adx_max,
+        max_lookback_years=(args.max_lookback_years if args.max_lookback_years > 0 else None),
     )
     text = json.dumps(report, indent=2, default=str)
     print(text)
